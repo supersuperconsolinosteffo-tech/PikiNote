@@ -190,6 +190,8 @@ The JUnit 5 test suite under `src/test/java/dev/pikinote/` covers:
 - `PlaybackEngineTest` — full sequential playback and indefinite looping across all three real arrangements, tick-0 start with join delay, simultaneous notes in a single wake-up, skipping empty ticks, optional song gaps, 3 independent concurrent players on different songs/positions without cross-player interference, disconnect/retire/duplicate-join/shutdown cleanup, reload without duplicate sessions, and stale reload generation rejection.
 - `PlaylistLoaderAndConfigTest` — automatic first-run directory/song installation, non-overwriting of customized files, missing/corrupt/wrong-extension/path-traversal error handling, warnings on custom instruments, duplicate-entry parse caching, and YAML config validation/clamping.
 - `PikiNoteCommandTest` — `pikinote.admin` permission enforcement, strict `reload`/`info` subcommand surface and tab completion, `/pikinote info` output fields, and `/pikinote reload` success/warning/failure reporting.
+- `PluginMetadataTest` — processed `plugin.yml` name, expanded version, main class, `api-version: 1.21.11`, zero external dependencies, single `/pikinote` command, and `pikinote.admin` default `op`.
+- `PaperSoundSinkTest` — early-exit guards skipping packet emission for offline players or zero effective volume.
 
 ---
 

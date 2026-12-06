@@ -196,7 +196,7 @@ public final class NbsParser {
         }
 
         // Part 3: Layers (optional — EOF right before this section is valid)
-        List<NbsLayer> layers = new ArrayList<>(reader.hasRemaining() ? layerCount : 0);
+        List<NbsLayer> layers = new ArrayList<>(reader.hasRemaining() ? Math.min(layerCount, 256) : 0);
         if (reader.hasRemaining()) {
             for (int i = 0; i < layerCount; i++) {
                 String layerName = reader.readString("layer[" + i + "] name");

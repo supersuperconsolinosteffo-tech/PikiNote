@@ -15,16 +15,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up JDK 21 (Temurin)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Verify Gradle wrapper permissions
         run: chmod +x ./gradlew
@@ -34,14 +34,15 @@ jobs:
         env:
           GRADLE_OPTS: -Dorg.gradle.console=plain
 
-      - name: Verify packaged JAR contents and NBS checksums
+      - name: Verify packaged JAR contents and publish summary
         run: |
           set -euo pipefail
           JAR="build/libs/PikiNote-1.0.0.jar"
           test -f "$JAR"
-          ls -lh "$JAR"
-          sha256sum "$JAR"
-          jar tf "$JAR" | sort
+          JAR_SIZE=$(stat -c%s "$JAR")
+          JAR_SHA=$(sha256sum "$JAR" | awk '{print $1}')
+          JAR_ENTRIES=$(jar tf "$JAR" | wc -l)
+
           mkdir -p /tmp/verify_jar
           unzip -qo "$JAR" 'songs/*.nbs' -d /tmp/verify_jar
           for f in jingle_bells_starlight.nbs We-Wish-You-A-Merry-Christmas.nbs Deck-The-Halls.nbs; do
@@ -49,8 +50,46 @@ jobs:
             echo "Verified identical: $f ($(sha256sum "$f" | awk '{print $1}'))"
           done
 
+          python3 - "$JAR" "$JAR_SIZE" "$JAR_SHA" "$JAR_ENTRIES" <<'PY'
+          import glob, os, sys, xml.etree.ElementTree as ET
+
+          jar_path, jar_size, jar_sha, jar_entries = sys.argv[1:5]
+          total = failures = errors = skipped = 0
+          suites = []
+          for xml_file in sorted(glob.glob("build/test-results/test/TEST-*.xml")):
+              root = ET.parse(xml_file).getroot()
+              t = int(root.attrib.get("tests", 0))
+              f = int(root.attrib.get("failures", 0))
+              e = int(root.attrib.get("errors", 0))
+              s = int(root.attrib.get("skipped", 0))
+              time_s = root.attrib.get("time", "0")
+              name = root.attrib.get("name", os.path.basename(xml_file))
+              total += t
+              failures += f
+              errors += e
+              skipped += s
+              suites.append((name, t, f, e, s, time_s))
+
+          passed = total - failures - errors - skipped
+          suite_summary = "; ".join(f"{n.rsplit('.', 1)[-1]}={t}/{t}" for n, t, f, e, s, _ in suites)
+          print(f"::notice title=JUnit Test Summary::{total} tests total, {passed} passed, {failures} failed, {errors} errors, {skipped} skipped ({suite_summary})")
+          print(f"::notice title=Compiled Plugin JAR::{jar_path} | size={jar_size} bytes | entries={jar_entries} | sha256={jar_sha}")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as out:
+                  out.write("## PikiNote Build & Test Summary\n\n")
+                  out.write(f"- **Artifact:** `{jar_path}` ({jar_size} bytes, {jar_entries} JAR entries)\n")
+                  out.write(f"- **SHA-256:** `{jar_sha}`\n")
+                  out.write(f"- **Tests:** {passed}/{total} passed ({failures} failed, {errors} errors, {skipped} skipped)\n\n")
+                  out.write("| Suite | Tests | Failures | Errors | Skipped | Time (s) |\n")
+                  out.write("|---|---:|---:|---:|---:|---:|\n")
+                  for n, t, f, e, s, time_s in suites:
+                      out.write(f"| `{n}` | {t} | {f} | {e} | {s} | {time_s} |\n")
+          PY
+
       - name: Upload compiled plugin JAR
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: PikiNote-plugin-jar
           path: build/libs/PikiNote-*.jar
