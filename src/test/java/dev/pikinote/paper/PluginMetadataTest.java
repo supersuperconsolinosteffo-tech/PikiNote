@@ -17,7 +17,10 @@ class PluginMetadataTest {
     void pluginYmlIsValidExpandedAndStandalone() throws Exception {
         try (InputStream in = getClass().getClassLoader().getResourceAsStream("plugin.yml")) {
             assertNotNull(in, "plugin.yml must exist on runtime classpath");
-            YamlConfiguration yml = YamlConfiguration.loadConfiguration(new InputStreamReader(in, StandardCharsets.UTF_8));
+            YamlConfiguration yml = new YamlConfiguration();
+            // Avoid splitting dotted permission node names like "pikinote.admin"
+            yml.options().pathSeparator('/');
+            yml.load(new InputStreamReader(in, StandardCharsets.UTF_8));
 
             assertEquals("PikiNote", yml.getString("name"));
             String version = yml.getString("version");
@@ -35,12 +38,12 @@ class PluginMetadataTest {
             // Only /pikinote command registered, guarded by pikinote.admin (default: op)
             assertNotNull(yml.getConfigurationSection("commands"));
             assertEquals(Set.of("pikinote"), yml.getConfigurationSection("commands").getKeys(false));
-            assertEquals("pikinote.admin", yml.getString("commands.pikinote.permission"));
-            assertEquals("/pikinote <reload|info>", yml.getString("commands.pikinote.usage"));
+            assertEquals("pikinote.admin", yml.getString("commands/pikinote/permission"));
+            assertEquals("/pikinote <reload|info>", yml.getString("commands/pikinote/usage"));
 
             assertNotNull(yml.getConfigurationSection("permissions"));
             assertEquals(Set.of("pikinote.admin"), yml.getConfigurationSection("permissions").getKeys(false));
-            assertEquals("op", yml.getString("permissions.pikinote.admin.default"));
+            assertEquals("op", yml.getString("permissions/pikinote.admin/default"));
         }
     }
 }
