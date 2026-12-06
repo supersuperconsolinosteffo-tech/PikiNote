@@ -1,0 +1,161 @@
+name: Release PikiNote
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v7
+
+      - name: Validate release tag and version metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION=$(grep -E '^pluginVersion=' gradle.properties | cut -d'=' -f2- | tr -d '[:space:]')
+          EXPECTED_TAG="v${VERSION}"
+          if [ "$TAG" != "$EXPECTED_TAG" ]; then
+            echo "::error title=Version Mismatch::Tag '${TAG}' does not match gradle.properties pluginVersion '${VERSION}' (expected '${EXPECTED_TAG}')."
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error title=Release Exists::GitHub Release '${TAG}' already exists; refusing to overwrite."
+            exit 1
+          fi
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "JAR=build/libs/PikiNote-${VERSION}.jar" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Verify Gradle wrapper permissions
+        run: chmod +x ./gradlew
+
+      - name: Build production JAR and run complete test suite
+        shell: bash
+        env:
+          GRADLE_OPTS: -Dorg.gradle.console=plain
+        run: |
+          set -o pipefail
+          if ! ./gradlew clean check build --no-daemon --stacktrace 2>&1 | tee /tmp/gradle.log; then
+            python3 - <<'PY'
+          with open("/tmp/gradle.log", encoding="utf-8", errors="replace") as f:
+              lines = f.read().splitlines()
+          interesting = [l for l in lines if any(k in l for k in ("error:", "warning:", "FAILED", "Assertion", "Exception", "FAILURE:", "* What went wrong:"))]
+          if not interesting:
+              interesting = lines[-20:]
+          for chunk_idx in range(0, min(len(interesting), 24), 4):
+              msg = " | ".join(interesting[chunk_idx:chunk_idx+4]).replace("%", "%25").replace("\r", "").replace("\n", " ")
+              print(f"::error title=Gradle Failure::{msg[:900]}")
+          PY
+            exit 1
+          fi
+
+      - name: Verify production JAR contents and test reports
+        run: |
+          set -euo pipefail
+          test -f "$JAR"
+          JAR_SIZE=$(stat -c%s "$JAR")
+          JAR_SHA=$(sha256sum "$JAR" | awk '{print $1}')
+          JAR_ENTRIES=$(jar tf "$JAR" | wc -l)
+
+          # Confirm zero .nbs files and zero bundled songs/ directory entries
+          PROHIBITED=$(jar tf "$JAR" | grep -iE '\.nbs$|(^|/)songs(/|$)' || true)
+          if [ -n "$PROHIBITED" ]; then
+            echo "::error title=Bundled Songs Found::Unexpected .nbs or songs/ entries in ${JAR}: ${PROHIBITED}"
+            exit 1
+          fi
+          for f in jingle_bells_starlight.nbs We-Wish-You-A-Merry-Christmas.nbs Deck-The-Halls.nbs; do
+            if jar tf "$JAR" | grep -Fq "$f"; then
+              echo "::error title=Bundled Song Found::Found prohibited file ${f} inside ${JAR}"
+              exit 1
+            fi
+          done
+
+          # Confirm required plugin metadata files and expanded version
+          jar tf "$JAR" | grep -Fxq "plugin.yml"
+          jar tf "$JAR" | grep -Fxq "config.yml"
+          unzip -p "$JAR" plugin.yml | grep -Eq "^version:[[:space:]]*'?${VERSION}'?[[:space:]]*$"
+
+          echo "JAR_SIZE=${JAR_SIZE}" >> "$GITHUB_ENV"
+          echo "JAR_SHA=${JAR_SHA}" >> "$GITHUB_ENV"
+          echo "JAR_ENTRIES=${JAR_ENTRIES}" >> "$GITHUB_ENV"
+
+          echo "::notice title=JAR Verification::Verified 0 .nbs entries, 0 songs/ entries, expanded plugin.yml version ${VERSION}, and config.yml in ${JAR}"
+
+          python3 - "$JAR" "$JAR_SIZE" "$JAR_SHA" "$JAR_ENTRIES" <<'PY'
+          import glob, os, sys, xml.etree.ElementTree as ET
+
+          jar_path, jar_size, jar_sha, jar_entries = sys.argv[1:5]
+          total = failures = errors = skipped = 0
+          suites = []
+          for xml_file in sorted(glob.glob("build/test-results/test/TEST-*.xml")):
+              root = ET.parse(xml_file).getroot()
+              t = int(root.attrib.get("tests", 0))
+              f = int(root.attrib.get("failures", 0))
+              e = int(root.attrib.get("errors", 0))
+              s = int(root.attrib.get("skipped", 0))
+              name = root.attrib.get("name", os.path.basename(xml_file))
+              total += t
+              failures += f
+              errors += e
+              skipped += s
+              suites.append((name, t, f, e, s))
+
+          assert total > 0 and failures == 0 and errors == 0, f"Test validation failed: {total=}, {failures=}, {errors=}"
+          passed = total - failures - errors - skipped
+          suite_summary = "; ".join(f"{n.rsplit('.', 1)[-1]}={t}/{t}" for n, t, _, _, _ in suites)
+          print(f"::notice title=JUnit Test Summary::{total} tests total, {passed} passed, {failures} failed, {errors} errors, {skipped} skipped ({suite_summary})")
+          print(f"::notice title=Production JAR::{jar_path} | size={jar_size} bytes | entries={jar_entries} | sha256={jar_sha}")
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/release-notes.md <<EOF
+          ## PikiNote ${TAG}
+
+          Lightweight, standalone per-player Minecraft NBS music playlist plugin for **Paper 1.21.11** (Java 21) using vanilla Note Block sound events with zero external dependencies, mods, or resource packs.
+
+          ### What's Changed
+          - **Removed bundled songs for year-round use:** None of the previously bundled \`.nbs\` arrangements (\`jingle_bells_starlight.nbs\`, \`We-Wish-You-A-Merry-Christmas.nbs\`, \`Deck-The-Halls.nbs\`) are packaged inside \`PikiNote-${VERSION}.jar\`, and automatic song extraction/restoration on startup has been removed.
+          - **Clean first-run setup:** On startup, PikiNote automatically generates \`plugins/PikiNote/config.yml\` and creates an **empty** \`plugins/PikiNote/songs/\` directory. Missing files listed in \`config.yml\` are reported cleanly without crashing.
+          - **Independent per-player playback:** Every player receives an isolated playback session starting at track 1, tick 0 using Paper's \`EntityScheduler\` and strictly player-targeted \`Player#playSound\` playback.
+
+          ### Adding Your Own Songs
+          1. Place \`PikiNote-${VERSION}.jar\` into your Paper **1.21.11** server's \`plugins/\` folder and start the server.
+          2. Upload your desired \`.nbs\` files manually into \`plugins/PikiNote/songs/\`.
+          3. List the filenames in order under \`playlist:\` in \`plugins/PikiNote/config.yml\`.
+          4. Run \`/pikinote reload\` (requires \`pikinote.admin\`, default: OP) to validate and start playback, or \`/pikinote info\` to inspect status.
+
+          ### Artifact Checksum
+          - **File:** \`PikiNote-${VERSION}.jar\` (\`${JAR_SIZE}\` bytes)
+          - **SHA-256:** \`${JAR_SHA}\`
+          EOF
+
+          gh release create "$TAG" "$JAR" \
+            --verify-tag \
+            --title "PikiNote ${TAG}" \
+            --notes-file /tmp/release-notes.md
+
+          RELEASE_URL=$(gh release view "$TAG" --json url --jq '.url')
+          ASSET_URL=$(gh release view "$TAG" --json assets --jq '.assets[0].url')
+          echo "::notice title=Published Release::release=${RELEASE_URL} | asset=${ASSET_URL}"
