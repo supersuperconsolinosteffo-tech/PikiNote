@@ -17,12 +17,8 @@ public record PluginConfig(
         boolean transposeOutOfRangeNotes,
         List<String> playlist
 ) {
-    /** Approved default Christmas playlist order shipped verbatim inside PikiNote. */
-    public static final List<String> DEFAULT_PLAYLIST = List.of(
-            "jingle_bells_starlight.nbs",
-            "We-Wish-You-A-Merry-Christmas.nbs",
-            "Deck-The-Halls.nbs"
-    );
+    /** Empty default playlist — server administrators supply and configure their own {@code .nbs} files. */
+    public static final List<String> DEFAULT_PLAYLIST = List.of();
 
     public static final boolean DEFAULT_AUTO_PLAY_ON_JOIN = true;
     public static final float DEFAULT_VOLUME = 1.0f;

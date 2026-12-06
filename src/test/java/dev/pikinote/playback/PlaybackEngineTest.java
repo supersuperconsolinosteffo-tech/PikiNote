@@ -4,9 +4,13 @@ import dev.pikinote.nbs.NbsParser;
 import dev.pikinote.nbs.NbsSong;
 import dev.pikinote.nbs.PlayableNote;
 import dev.pikinote.nbs.VanillaInstrument;
+import dev.pikinote.paper.PaperConfigReader;
 import dev.pikinote.testutil.NbsTestWriter;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -20,6 +24,12 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.jupiter.api.Assertions.*;
 
 class PlaybackEngineTest {
+
+    private static final List<String> REPO_FIXTURE_PLAYLIST = List.of(
+            "jingle_bells_starlight.nbs",
+            "We-Wish-You-A-Merry-Christmas.nbs",
+            "Deck-The-Halls.nbs"
+    );
 
     private static Path repoRoot() {
         String configured = System.getProperty("pikinote.repoRoot");
@@ -202,7 +212,7 @@ class PlaybackEngineTest {
     void playsFullApprovedPlaylistSequentiallyAndLoopsIndefinitelyFromTickZero() throws Exception {
         FakeClock clock = new FakeClock();
         PlaybackManager manager = new PlaybackManager();
-        PluginConfig config = new PluginConfig(true, 0.8f, 10L, 0L, "RECORDS", true, PluginConfig.DEFAULT_PLAYLIST);
+        PluginConfig config = new PluginConfig(true, 0.8f, 10L, 0L, "RECORDS", true, REPO_FIXTURE_PLAYLIST);
         long gen = manager.nextReloadGeneration();
         assertTrue(manager.applyReloadSnapshot(loadApprovedSnapshot(gen, config), List.of()));
 
@@ -334,7 +344,7 @@ class PlaybackEngineTest {
     void maintainsCompletelyIndependentPlaybackAcrossThreeConcurrentPlayers() throws Exception {
         FakeClock soloClock = new FakeClock();
         PlaybackManager soloManager = new PlaybackManager();
-        PluginConfig cfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, PluginConfig.DEFAULT_PLAYLIST);
+        PluginConfig cfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, REPO_FIXTURE_PLAYLIST);
         soloManager.applyReloadSnapshot(loadApprovedSnapshot(soloManager.nextReloadGeneration(), cfg), List.of());
         FakePlayer baselineAlice = new FakePlayer(soloClock);
         soloManager.handlePlayerJoin(baselineAlice.target());
@@ -399,7 +409,7 @@ class PlaybackEngineTest {
     void cleansUpOnDisconnectRetireDuplicateJoinAndDisableWithoutAffectingOtherPlayers() throws Exception {
         FakeClock clock = new FakeClock();
         PlaybackManager manager = new PlaybackManager();
-        PluginConfig cfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, PluginConfig.DEFAULT_PLAYLIST);
+        PluginConfig cfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, REPO_FIXTURE_PLAYLIST);
         manager.applyReloadSnapshot(loadApprovedSnapshot(manager.nextReloadGeneration(), cfg), List.of());
 
         FakePlayer alice = new FakePlayer(clock);
@@ -456,7 +466,7 @@ class PlaybackEngineTest {
     void handlesReloadWithoutDuplicateSessionsAndRejectsStaleGenerations() throws Exception {
         FakeClock clock = new FakeClock();
         PlaybackManager manager = new PlaybackManager();
-        PluginConfig cfg1 = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, PluginConfig.DEFAULT_PLAYLIST);
+        PluginConfig cfg1 = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, REPO_FIXTURE_PLAYLIST);
         manager.applyReloadSnapshot(loadApprovedSnapshot(manager.nextReloadGeneration(), cfg1), List.of());
 
         FakePlayer p1 = new FakePlayer(clock);
@@ -504,7 +514,7 @@ class PlaybackEngineTest {
         assertEquals(0.5f, p1.events.get(p1.events.size() - 1).masterVolume());
 
         // Reload with auto-play-on-join=false stops all active sessions.
-        PluginConfig disabledCfg = new PluginConfig(false, 1.0f, 10L, 0L, "RECORDS", true, PluginConfig.DEFAULT_PLAYLIST);
+        PluginConfig disabledCfg = new PluginConfig(false, 1.0f, 10L, 0L, "RECORDS", true, REPO_FIXTURE_PLAYLIST);
         assertTrue(manager.applyReloadSnapshot(
                 loadApprovedSnapshot(manager.nextReloadGeneration(), disabledCfg),
                 List.of(p1.target(), p2.target())
@@ -568,7 +578,7 @@ class PlaybackEngineTest {
     void globalPauseSilencesEveryoneBlocksJoinsAndReconnectsAndResumesPreservedPositionsOnReload() throws Exception {
         FakeClock clock = new FakeClock();
         PlaybackManager manager = new PlaybackManager();
-        PluginConfig cfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, PluginConfig.DEFAULT_PLAYLIST);
+        PluginConfig cfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, REPO_FIXTURE_PLAYLIST);
         PlaylistSnapshot initialSnapshot = loadApprovedSnapshot(manager.nextReloadGeneration(), cfg);
         manager.applyReloadSnapshot(initialSnapshot, List.of());
 
@@ -740,5 +750,154 @@ class PlaybackEngineTest {
         clock.advanceTo(50L);
         assertEquals("s2.nbs", manager.sessionStatus(early.id).orElseThrow().songFileName());
         assertEquals(VanillaInstrument.PLING, early.events.get(early.events.size() - 1).note().instrument());
+    }
+
+    @Test
+    void loadsPlaysReplacesAndReloadsArbitraryCustomSongsFromDiskWithoutOriginalBundledFiles(@TempDir Path tempDir) throws Exception {
+        Path configPath = tempDir.resolve("config.yml");
+        Path songsDir = tempDir.resolve("songs");
+        Files.createDirectories(songsDir);
+
+        // 1. Write 3 completely new NBS songs with filenames unrelated to the original bundled songs.
+        // Each song is 4 NBS ticks long (ticks 0..3 -> duration 4 ticks = 8 server ticks at 10 TPS).
+        Files.write(songsDir.resolve("aurora_dawn.nbs"), new NbsTestWriter()
+                .name("Aurora Dawn").tempoHundredths(1000).songLength(3)
+                .addNote(0, 0, VanillaInstrument.HARP.nbsId(), 45)
+                .addNote(2, 0, VanillaInstrument.HARP.nbsId(), 49)
+                .toBytes());
+        Files.write(songsDir.resolve("Wait... Midnight.nbs"), new NbsTestWriter()
+                .name("Wait Midnight").tempoHundredths(1000).songLength(3)
+                .addNote(0, 0, VanillaInstrument.FLUTE.nbsId(), 47)
+                .toBytes());
+        Files.write(songsDir.resolve("Ocean-Breeze.NBS"), new NbsTestWriter()
+                .name("Ocean Breeze").tempoHundredths(1000).songLength(3)
+                .addNote(0, 0, VanillaInstrument.BELL.nbsId(), 52)
+                .toBytes());
+
+        Files.writeString(configPath, """
+                auto-play-on-join: true
+                volume: 1.0
+                join-delay-ticks: 0
+                song-gap-ticks: 0
+                sound-category: RECORDS
+                transpose-out-of-range-notes: true
+                playlist:
+                  - aurora_dawn.nbs
+                  - Wait... Midnight.nbs
+                  - ocean-breeze.nbs
+                """, StandardCharsets.UTF_8);
+
+        FakeClock clock = new FakeClock();
+        PlaybackManager manager = new PlaybackManager();
+
+        PaperConfigReader.ReadResult r1 = PaperConfigReader.readWithDiagnostics(configPath, null);
+        assertTrue(r1.issues().isEmpty());
+        PlaylistSnapshot snap1 = PlaylistLoader.load(manager.nextReloadGeneration(), r1.config(), songsDir, r1.issues());
+        assertEquals(3, snap1.loadedCount());
+        assertEquals(0, snap1.failedCount());
+        assertTrue(manager.applyReloadSnapshot(snap1, List.of()));
+
+        // 2. Verify all 3 custom songs play in exact playlist order and loop back to track 1.
+        FakePlayer player = new FakePlayer(clock);
+        assertTrue(manager.handlePlayerJoin(player.target()));
+        clock.advanceTo(0L);
+        assertEquals("aurora_dawn.nbs", manager.sessionStatus(player.id).orElseThrow().songFileName());
+        assertEquals(VanillaInstrument.HARP, player.events.get(0).note().instrument());
+
+        clock.advanceTo(8L);
+        assertEquals("Wait... Midnight.nbs", manager.sessionStatus(player.id).orElseThrow().songFileName());
+        assertEquals(VanillaInstrument.FLUTE, player.events.get(player.events.size() - 1).note().instrument());
+
+        clock.advanceTo(16L);
+        assertEquals("Ocean-Breeze.NBS", manager.sessionStatus(player.id).orElseThrow().songFileName());
+        assertEquals(VanillaInstrument.BELL, player.events.get(player.events.size() - 1).note().instrument());
+
+        clock.advanceTo(24L);
+        assertEquals("aurora_dawn.nbs", manager.sessionStatus(player.id).orElseThrow().songFileName());
+
+        // 3. Overwrite aurora_dawn.nbs in place with a completely different valid NBS song and reload (no stale cache!).
+        Files.write(songsDir.resolve("aurora_dawn.nbs"), new NbsTestWriter()
+                .name("Aurora Reimagined").tempoHundredths(1000).songLength(3)
+                .addNote(0, 0, VanillaInstrument.BANJO.nbsId(), 50)
+                .toBytes());
+        PaperConfigReader.ReadResult r2 = PaperConfigReader.readWithDiagnostics(configPath, null);
+        PlaylistSnapshot snap2 = PlaylistLoader.load(manager.nextReloadGeneration(), r2.config(), songsDir, r2.issues());
+        assertEquals("Aurora Reimagined", snap2.loadedSongs().get(0).displayName());
+        assertNotSame(snap1.loadedSongs().get(0), snap2.loadedSongs().get(0));
+        int eventsBeforeOverwriteReload = player.events.size();
+        assertTrue(manager.applyReloadSnapshot(snap2, List.of(player.target())));
+        clock.advanceTo(24L);
+        assertTrue(player.events.size() > eventsBeforeOverwriteReload);
+        assertEquals(VanillaInstrument.BANJO, player.events.get(eventsBeforeOverwriteReload).note().instrument());
+
+        // 4. Pause globally (/pikinote stop), verify new join is silent, then replace all files + playlist in config.yml.
+        assertEquals(1, manager.pauseAll());
+        assertTrue(manager.isGloballyPaused());
+        FakePlayer lateJoiner = new FakePlayer(clock);
+        assertFalse(manager.handlePlayerJoin(lateJoiner.target()));
+        int countWhilePaused = player.events.size();
+        clock.advanceTo(40L);
+        assertEquals(countWhilePaused, player.events.size());
+        assertTrue(lateJoiner.events.isEmpty());
+
+        // Delete old files, write 3 brand-new files with different names, update config.yml, and reload.
+        Files.delete(songsDir.resolve("aurora_dawn.nbs"));
+        Files.delete(songsDir.resolve("Wait... Midnight.nbs"));
+        Files.delete(songsDir.resolve("Ocean-Breeze.NBS"));
+
+        Files.write(songsDir.resolve("sunset_groove.nbs"), new NbsTestWriter()
+                .name("Sunset Groove").tempoHundredths(1000).songLength(3)
+                .addNote(0, 0, VanillaInstrument.GUITAR.nbsId(), 45)
+                .toBytes());
+        Files.write(songsDir.resolve("neon_city.nbs"), new NbsTestWriter()
+                .name("Neon City").tempoHundredths(1000).songLength(3)
+                .addNote(0, 0, VanillaInstrument.BIT.nbsId(), 48)
+                .toBytes());
+        Files.write(songsDir.resolve("starlight_cafe.nbs"), new NbsTestWriter()
+                .name("Starlight Cafe").tempoHundredths(1000).songLength(3)
+                .addNote(0, 0, VanillaInstrument.PLING.nbsId(), 52)
+                .toBytes());
+
+        Files.writeString(configPath, """
+                auto-play-on-join: true
+                volume: 0.75
+                join-delay-ticks: 0
+                song-gap-ticks: 0
+                sound-category: RECORDS
+                transpose-out-of-range-notes: true
+                playlist:
+                  - sunset_groove.nbs
+                  - neon_city.nbs
+                  - starlight_cafe.nbs
+                """, StandardCharsets.UTF_8);
+
+        PaperConfigReader.ReadResult r3 = PaperConfigReader.readWithDiagnostics(configPath, null);
+        assertTrue(r3.issues().isEmpty());
+        PlaylistSnapshot snap3 = PlaylistLoader.load(manager.nextReloadGeneration(), r3.config(), songsDir, r3.issues());
+        assertEquals(3, snap3.loadedCount());
+        assertEquals(0, snap3.failedCount());
+        assertEquals(
+                List.of("sunset_groove.nbs", "neon_city.nbs", "starlight_cafe.nbs"),
+                snap3.loadedSongs().stream().map(NbsSong::fileName).toList()
+        );
+
+        assertTrue(manager.applyReloadSnapshot(snap3, List.of(player.target(), lateJoiner.target())));
+        assertFalse(manager.isGloballyPaused());
+        assertEquals(2, manager.activeSessionCount());
+
+        // Old song was removed, so both players start smoothly at sunset_groove.nbs and progress through the new playlist.
+        clock.advanceTo(40L);
+        assertEquals("sunset_groove.nbs", manager.sessionStatus(player.id).orElseThrow().songFileName());
+        assertEquals(VanillaInstrument.GUITAR, player.events.get(countWhilePaused).note().instrument());
+        assertEquals(0.75f, player.events.get(countWhilePaused).masterVolume());
+        assertEquals(VanillaInstrument.GUITAR, lateJoiner.events.get(0).note().instrument());
+
+        clock.advanceTo(48L);
+        assertEquals("neon_city.nbs", manager.sessionStatus(player.id).orElseThrow().songFileName());
+        assertEquals(VanillaInstrument.BIT, player.events.get(player.events.size() - 1).note().instrument());
+
+        clock.advanceTo(56L);
+        assertEquals("starlight_cafe.nbs", manager.sessionStatus(player.id).orElseThrow().songFileName());
+        assertEquals(VanillaInstrument.PLING, player.events.get(player.events.size() - 1).note().instrument());
     }
 }

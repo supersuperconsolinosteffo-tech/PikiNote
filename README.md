@@ -89,15 +89,18 @@ sound-category: RECORDS
 
 # Transpose notes outside Minecraft's vanilla 2-octave range (NBS keys 33-57, F#3-F#5) by octaves
 # so they remain in key on vanilla clients without resource packs.
-# All three bundled Christmas arrangements use keys 34-56 and are unaffected.
 transpose-out-of-range-notes: true
 
 # Sequential playlist order (filenames located inside plugins/PikiNote/songs/).
 # Repeats indefinitely: track 1 -> track 2 -> track 3 -> track 1 -> ...
-playlist:
-  - jingle_bells_starlight.nbs
-  - We-Wish-You-A-Merry-Christmas.nbs
-  - Deck-The-Halls.nbs
+# Place your own .nbs files in plugins/PikiNote/songs/, list their filenames below,
+# and run /pikinote reload to load them without restarting the server.
+# Wrap filenames containing special YAML characters (such as ': ', '#', '[', or quotes) in double quotes.
+# Example:
+# playlist:
+#   - first_track.nbs
+#   - "Artist: Second Track.nbs"
+playlist: []
 ```
 
 ### Configuration Reference
@@ -110,7 +113,7 @@ playlist:
 | `song-gap-ticks` | integer (`>= 0`) | `0` | Optional silent pause in server ticks between consecutive songs. `0` preserves exact NBS song duration without extra gap. |
 | `sound-category` | string | `RECORDS` | Minecraft sound slider category (`RECORDS` = Jukebox/Note Blocks). Unrecognized names fall back to `RECORDS` with a console warning. |
 | `transpose-out-of-range-notes` | boolean | `true` | Octave-folds keys outside vanilla `33..57` (`F#3`–`F#5`) into `[0.5, 2.0]` pitch range to preserve pitch class instead of clamping. |
-| `playlist` | list of strings | The 3 Christmas tracks | Ordered `.nbs` filenames inside `plugins/PikiNote/songs/`. Path traversal (e.g. `..` or absolute paths) is rejected. |
+| `playlist` | list of strings | `[]` (empty) | Ordered `.nbs` filenames inside `plugins/PikiNote/songs/`. Supports arbitrary filenames (with exact match preferred and unambiguous case-insensitive fallback on case-sensitive filesystems). Path traversal (`..` segments, absolute paths, escaping symlinks) is rejected. |
 
 ---
 

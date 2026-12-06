@@ -16,7 +16,9 @@ public record PlaylistSnapshot(
         PluginConfig config,
         List<NbsSong> loadedSongs,
         List<TrackLoadResult> results,
-        List<String> installedDefaults
+        List<String> installedDefaults,
+        List<String> configIssues,
+        List<String> availableSongs
 ) {
     public PlaylistSnapshot {
         Objects.requireNonNull(loadedAt, "loadedAt");
@@ -24,6 +26,19 @@ public record PlaylistSnapshot(
         loadedSongs = List.copyOf(Objects.requireNonNull(loadedSongs, "loadedSongs"));
         results = List.copyOf(Objects.requireNonNull(results, "results"));
         installedDefaults = List.copyOf(Objects.requireNonNull(installedDefaults, "installedDefaults"));
+        configIssues = List.copyOf(Objects.requireNonNull(configIssues, "configIssues"));
+        availableSongs = List.copyOf(Objects.requireNonNull(availableSongs, "availableSongs"));
+    }
+
+    public PlaylistSnapshot(
+            long generation,
+            Instant loadedAt,
+            PluginConfig config,
+            List<NbsSong> loadedSongs,
+            List<TrackLoadResult> results,
+            List<String> installedDefaults
+    ) {
+        this(generation, loadedAt, config, loadedSongs, results, installedDefaults, List.of(), List.of());
     }
 
     public boolean hasSongs() {

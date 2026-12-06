@@ -312,4 +312,23 @@ class NbsParserTest {
         NbsParseException negEx = assertThrows(NbsParseException.class, () -> NbsParser.parse("neg.nbs", negStr.toByteArray()));
         assertTrue(negEx.getMessage().toLowerCase().contains("negative"));
     }
+
+    @Test
+    void acceptsOptionalLayerSectionEndingCleanlyAtEofBetweenLayers() throws Exception {
+        // Header declares 3 layers while Part 3 writes only 1 complete layer before EOF.
+        byte[] full = new NbsTestWriter()
+                .version(5)
+                .addNote(0, 0, 0, 45)
+                .addNote(0, 2, 7, 49)
+                .addLayer("OnlyWrittenLayer", 0, 80, 100)
+                .includeCustomSection(false)
+                .toBytes();
+        // OpenNBS v5 header offsets: [0..1]=0, [2]=ver, [3]=vanillaInst, [4..5]=songLen, [6..7]=layerCount (LE).
+        full[6] = 3;
+        full[7] = 0;
+        NbsSong parsed = NbsParser.parse("partial_layers.nbs", full);
+        assertEquals(3, parsed.header().layerCount());
+        assertEquals(1, parsed.layers().size());
+        assertEquals(2, parsed.playableNoteCount());
+    }
 }

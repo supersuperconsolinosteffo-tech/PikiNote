@@ -162,10 +162,11 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
         int totalEntries = snapshot.results().size();
         int loaded = snapshot.loadedCount();
         int failed = snapshot.failedCount();
+        boolean hasConfigIssues = !snapshot.configIssues().isEmpty();
 
-        NamedTextColor summaryColor = (failed == 0 && loaded > 0)
+        NamedTextColor summaryColor = (!hasConfigIssues && failed == 0 && loaded > 0)
                 ? NamedTextColor.GREEN
-                : (loaded > 0 ? NamedTextColor.YELLOW : NamedTextColor.RED);
+                : ((loaded > 0 || (totalEntries == 0 && !hasConfigIssues)) ? NamedTextColor.YELLOW : NamedTextColor.RED);
 
         sender.sendMessage(prefix()
                 .append(Component.text("Reload complete in " + report.durationMillis() + " ms: ", NamedTextColor.WHITE))
@@ -174,6 +175,10 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
                         ? Component.text(" (" + failed + " failed)", NamedTextColor.RED)
                         : Component.empty()));
 
+        for (String issue : snapshot.configIssues()) {
+            sender.sendMessage(Component.text("  [CONFIG] " + issue, NamedTextColor.RED));
+        }
+
         if (!snapshot.installedDefaults().isEmpty()) {
             sender.sendMessage(Component.text("  Installed default song(s): "
                     + String.join(", ", snapshot.installedDefaults()), NamedTextColor.AQUA));
@@ -181,6 +186,15 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
 
         if (snapshot.results().isEmpty()) {
             sender.sendMessage(Component.text("  Playlist is empty in config.yml.", NamedTextColor.YELLOW));
+            if (!snapshot.availableSongs().isEmpty()) {
+                sender.sendMessage(Component.text(
+                        "  Found " + snapshot.availableSongs().size()
+                                + " .nbs file(s) in plugins/PikiNote/songs/: "
+                                + formatSongList(snapshot.availableSongs())
+                                + " — list them under 'playlist:' in config.yml and run /pikinote reload.",
+                        NamedTextColor.AQUA
+                ));
+            }
         } else {
             for (int i = 0; i < snapshot.results().size(); i++) {
                 TrackLoadResult result = snapshot.results().get(i);
@@ -207,6 +221,13 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
                             NamedTextColor.RED
                     ));
                 }
+            }
+            if (failed > 0 && !snapshot.availableSongs().isEmpty()) {
+                sender.sendMessage(Component.text(
+                        "  Available .nbs file(s) in plugins/PikiNote/songs/: "
+                                + formatSongList(snapshot.availableSongs()),
+                        NamedTextColor.GRAY
+                ));
             }
         }
 
@@ -295,6 +316,21 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
             }
         }
 
+        if (!snapshot.configIssues().isEmpty()) {
+            sender.sendMessage(Component.text("Config Issues:", NamedTextColor.RED));
+            for (String issue : snapshot.configIssues()) {
+                sender.sendMessage(Component.text("  - " + issue, NamedTextColor.RED));
+            }
+        }
+
+        if (snapshot.loadedSongs().isEmpty() && !snapshot.availableSongs().isEmpty()) {
+            sender.sendMessage(labelValue(
+                    "Songs Folder",
+                    formatSongList(snapshot.availableSongs()) + " (add under 'playlist:' in config.yml)",
+                    NamedTextColor.AQUA
+            ));
+        }
+
         if (snapshot.failedCount() > 0) {
             sender.sendMessage(Component.text("Failed Entries:", NamedTextColor.RED));
             for (TrackLoadResult result : snapshot.results()) {
@@ -306,6 +342,14 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
                 }
             }
         }
+    }
+
+    private static String formatSongList(List<String> files) {
+        final int maxShown = 10;
+        if (files.size() <= maxShown) {
+            return String.join(", ", files);
+        }
+        return String.join(", ", files.subList(0, maxShown)) + " (+" + (files.size() - maxShown) + " more)";
     }
 
     private void sendUsage(CommandSender sender, String label) {

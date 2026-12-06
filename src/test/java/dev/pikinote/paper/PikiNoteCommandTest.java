@@ -271,4 +271,42 @@ class PikiNoteCommandTest {
         assertEquals(1, manager.activeSessionCount());
         assertEquals(0, manager.pausedSessionCount());
     }
+
+    @Test
+    void surfacesConfigIssuesAndAvailableSongsHintInReloadAndInfo() {
+        PlaybackManager manager = new PlaybackManager();
+        PlaylistSnapshot diagnosticSnapshot = new PlaylistSnapshot(
+                manager.nextReloadGeneration(),
+                Instant.now(),
+                PluginConfig.defaults(),
+                List.of(),
+                List.of(),
+                List.of(),
+                List.of("Failed to parse config.yml YAML (invalid syntax)."),
+                List.of("custom_a.nbs", "custom_b.nbs")
+        );
+        manager.applyReloadSnapshot(diagnosticSnapshot, List.of());
+
+        PikiNoteCommand cmd = new PikiNoteCommand(
+                manager,
+                new PikiNoteCommand.EnvironmentInfo("1.0.0", "1.21.11", "Paper", "1.21.11", "21.0.8"),
+                () -> 0,
+                cb -> cb.accept(new PikiNoteCommand.ReloadReport(true, diagnosticSnapshot, 3L, 0))
+        );
+
+        List<String> messages = new ArrayList<>();
+        CommandSender admin = mockSender(true, messages);
+
+        cmd.onCommand(admin, DUMMY_COMMAND, "pikinote", new String[] {"reload"});
+        String reloadOut = String.join("\n", messages);
+        assertTrue(reloadOut.contains("[CONFIG] Failed to parse config.yml YAML"));
+        assertTrue(reloadOut.contains("custom_a.nbs, custom_b.nbs"));
+
+        messages.clear();
+        cmd.onCommand(admin, DUMMY_COMMAND, "pikinote", new String[] {"info"});
+        String infoOut = String.join("\n", messages);
+        assertTrue(infoOut.contains("Config Issues"));
+        assertTrue(infoOut.contains("Failed to parse config.yml YAML"));
+        assertTrue(infoOut.contains("custom_a.nbs, custom_b.nbs"));
+    }
 }

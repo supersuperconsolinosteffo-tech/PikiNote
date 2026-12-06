@@ -49,6 +49,21 @@ public final class NbsParser {
      */
     public static NbsSong parse(Path path, boolean transposeOutOfRange) throws IOException, NbsParseException {
         String fileName = path.getFileName() != null ? path.getFileName().toString() : path.toString();
+        return parse(path, fileName, transposeOutOfRange);
+    }
+
+    /**
+     * Parses an NBS file from disk using an explicit display/relative filename on the returned {@link NbsSong}.
+     *
+     * @param path                Path to the {@code .nbs} file on disk.
+     * @param displayFileName     Filename (or songs-relative path) recorded on the parsed {@link NbsSong}.
+     * @param transposeOutOfRange Whether keys outside 33-57 (F#3-F#5) are octave-folded into vanilla range.
+     */
+    public static NbsSong parse(Path path, String displayFileName, boolean transposeOutOfRange)
+            throws IOException, NbsParseException {
+        String fileName = (displayFileName != null && !displayFileName.isBlank())
+                ? displayFileName
+                : (path.getFileName() != null ? path.getFileName().toString() : path.toString());
         long size = Files.size(path);
         if (size == 0) {
             throw new NbsParseException(fileName + ": file is empty (0 bytes)");
@@ -195,10 +210,13 @@ public final class NbsParser {
             }
         }
 
-        // Part 3: Layers (optional — EOF right before this section is valid)
+        // Part 3: Layers (optional — EOF right before this section or cleanly between layers is valid)
         List<NbsLayer> layers = new ArrayList<>(reader.hasRemaining() ? Math.min(layerCount, 256) : 0);
         if (reader.hasRemaining()) {
             for (int i = 0; i < layerCount; i++) {
+                if (!reader.hasRemaining()) {
+                    break;
+                }
                 String layerName = reader.readString("layer[" + i + "] name");
                 int lock = (formatVersion >= 4) ? reader.readUnsignedByte("layer[" + i + "] lock") : NbsLayer.LOCK_UNLOCKED;
                 int volume = reader.readUnsignedByte("layer[" + i + "] volume");

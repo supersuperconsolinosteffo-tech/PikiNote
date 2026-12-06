@@ -28,7 +28,9 @@ class PlaylistLoaderAndConfigTest {
         Path songsDir = tempDir.resolve("songs");
         assertTrue(Files.notExists(songsDir));
 
-        // First startup creates plugins/PikiNote/songs/ and leaves it completely empty.
+        // First startup creates plugins/PikiNote/songs/ and leaves it completely empty,
+        // with zero hardcoded original song filenames and zero spurious failures.
+        assertTrue(PluginConfig.DEFAULT_PLAYLIST.isEmpty(), "Default playlist must not hardcode original bundled filenames");
         PlaylistSnapshot first = PlaylistLoader.load(1L, PluginConfig.defaults(), songsDir);
         assertTrue(Files.isDirectory(songsDir));
         try (Stream<Path> entries = Files.list(songsDir)) {
@@ -36,11 +38,8 @@ class PlaylistLoaderAndConfigTest {
         }
         assertTrue(first.installedDefaults().isEmpty());
         assertEquals(0, first.loadedCount());
-        assertEquals(3, first.failedCount());
-        for (TrackLoadResult result : first.results()) {
-            assertFalse(result.loaded());
-            assertTrue(result.errorMessage().contains("File not found"));
-        }
+        assertEquals(0, first.failedCount());
+        assertTrue(first.results().isEmpty());
 
         // PlaybackManager handles an empty loaded playlist gracefully without crashing.
         PlaybackManager manager = new PlaybackManager();
@@ -196,6 +195,7 @@ class PlaylistLoaderAndConfigTest {
         assertEquals(0L, defaults.songGapTicks());
         assertEquals("RECORDS", defaults.soundCategory());
         assertTrue(defaults.transposeOutOfRangeNotes());
+        assertEquals(List.of(), defaults.playlist());
         assertEquals(PluginConfig.DEFAULT_PLAYLIST, defaults.playlist());
 
         // Clamping out-of-range values
@@ -208,8 +208,8 @@ class PlaylistLoaderAndConfigTest {
                 sound-category: BOGUS
                 transpose-out-of-range-notes: false
                 playlist:
-                  - Deck-The-Halls.nbs
-                  - jingle_bells_starlight.nbs
+                  - custom_two.nbs
+                  - custom_one.nbs
                 """, StandardCharsets.UTF_8);
         PluginConfig clamped = PaperConfigReader.read(weirdCfgFile, null);
         assertFalse(clamped.autoPlayOnJoin());
@@ -218,16 +218,150 @@ class PlaylistLoaderAndConfigTest {
         assertEquals(0L, clamped.songGapTicks());
         assertEquals("RECORDS", clamped.soundCategory());
         assertFalse(clamped.transposeOutOfRangeNotes());
-        assertEquals(List.of("Deck-The-Halls.nbs", "jingle_bells_starlight.nbs"), clamped.playlist());
+        assertEquals(List.of("custom_two.nbs", "custom_one.nbs"), clamped.playlist());
 
         // Negative volume clamps to 0.0
         Path negVol = tempDir.resolve("neg-vol.yml");
         Files.writeString(negVol, "volume: -3.0\n", StandardCharsets.UTF_8);
         assertEquals(0.0f, PaperConfigReader.read(negVol, null).volume(), 1e-6f);
 
-        // Broken YAML falls back cleanly to defaults
+        // Broken YAML reports diagnostic issue and falls back to empty playlist (never original bundled filenames)
         Path broken = tempDir.resolve("broken.yml");
         Files.writeString(broken, "playlist: [unclosed\n  :\n", StandardCharsets.UTF_8);
-        assertEquals(PluginConfig.defaults(), PaperConfigReader.read(broken, null));
+        PaperConfigReader.ReadResult brokenResult = PaperConfigReader.readWithDiagnostics(broken, null);
+        assertEquals(PluginConfig.defaults(), brokenResult.config());
+        assertTrue(brokenResult.config().playlist().isEmpty());
+        assertFalse(brokenResult.issues().isEmpty());
+        assertTrue(brokenResult.issues().get(0).contains("Failed to parse config.yml"));
+    }
+
+    @Test
+    void handlesBomInvalidEncodingBlankPlaylistScalarPlaylistAndUnquotedColonsWithoutHardcodedFallback(@TempDir Path tempDir) throws Exception {
+        // UTF-8 BOM prefix is stripped cleanly
+        Path bomCfg = tempDir.resolve("bom.yml");
+        Files.writeString(bomCfg, "\uFEFFplaylist:\n  - alpha.nbs\n  - beta.nbs\n", StandardCharsets.UTF_8);
+        PaperConfigReader.ReadResult bomRes = PaperConfigReader.readWithDiagnostics(bomCfg, null);
+        assertTrue(bomRes.issues().isEmpty());
+        assertEquals(List.of("alpha.nbs", "beta.nbs"), bomRes.config().playlist());
+
+        // Blank playlist: (YAML null) yields empty list, never hardcoded Christmas songs
+        Path blankPlaylist = tempDir.resolve("blank.yml");
+        Files.writeString(blankPlaylist, "playlist:\n  # - commented_out.nbs\n", StandardCharsets.UTF_8);
+        PaperConfigReader.ReadResult blankRes = PaperConfigReader.readWithDiagnostics(blankPlaylist, null);
+        assertTrue(blankRes.issues().isEmpty());
+        assertTrue(blankRes.config().playlist().isEmpty());
+
+        // Omitted playlist key yields empty list
+        Path omittedPlaylist = tempDir.resolve("omitted.yml");
+        Files.writeString(omittedPlaylist, "volume: 0.9\n", StandardCharsets.UTF_8);
+        PaperConfigReader.ReadResult omittedRes = PaperConfigReader.readWithDiagnostics(omittedPlaylist, null);
+        assertTrue(omittedRes.issues().isEmpty());
+        assertTrue(omittedRes.config().playlist().isEmpty());
+
+        // Non-list scalar playlist yields diagnostic issue + empty list
+        Path scalarPlaylist = tempDir.resolve("scalar.yml");
+        Files.writeString(scalarPlaylist, "playlist: single_song.nbs\n", StandardCharsets.UTF_8);
+        PaperConfigReader.ReadResult scalarRes = PaperConfigReader.readWithDiagnostics(scalarPlaylist, null);
+        assertTrue(scalarRes.config().playlist().isEmpty());
+        assertTrue(scalarRes.issues().stream().anyMatch(s -> s.contains("not a YAML list")));
+
+        // Unquoted colon parsed by YAML as a mapping surfaces quote guidance
+        Path colonPlaylist = tempDir.resolve("colon.yml");
+        Files.writeString(colonPlaylist, "playlist:\n  - Composer: Theme.nbs\n", StandardCharsets.UTF_8);
+        PaperConfigReader.ReadResult colonRes = PaperConfigReader.readWithDiagnostics(colonPlaylist, null);
+        assertTrue(colonRes.issues().stream().anyMatch(s -> s.contains("double quotes")));
+
+        // Invalid UTF-8 bytes report explicit UTF-8 diagnostic and empty playlist
+        Path badEncoding = tempDir.resolve("bad-utf8.yml");
+        Files.write(badEncoding, new byte[] {'p', 'l', 'a', 'y', 'l', 'i', 's', 't', ':', '\n', ' ', ' ', '-', ' ', (byte) 0xE8, '.', 'n', 'b', 's'});
+        PaperConfigReader.ReadResult encRes = PaperConfigReader.readWithDiagnostics(badEncoding, null);
+        assertTrue(encRes.config().playlist().isEmpty());
+        assertTrue(encRes.issues().stream().anyMatch(s -> s.contains("UTF-8")));
+    }
+
+    @Test
+    void supportsEllipsisFilenamesCaseInsensitiveLookupSubdirectoriesAndRejectsAmbiguityOrEscapingSymlinks(@TempDir Path tempDir) throws Exception {
+        Path songsDir = tempDir.resolve("songs");
+        Path subDir = songsDir.resolve("Ambient");
+        Files.createDirectories(subDir);
+
+        byte[] songBytes = new NbsTestWriter().name("Custom Track").addNote(0, 0, 7, 45).toBytes();
+        Files.write(songsDir.resolve("Wait... What.nbs"), songBytes);
+        Files.write(songsDir.resolve("Summer-Vibes.NBS"), songBytes);
+        Files.write(subDir.resolve("Rainy Day.nbs"), songBytes);
+
+        // Outside file targeted by symlink inside songs/
+        Path outside = tempDir.resolve("secret.nbs");
+        Files.write(outside, songBytes);
+        Path symlink = songsDir.resolve("escape_link.nbs");
+        boolean createdSymlink = false;
+        try {
+            Files.createSymbolicLink(symlink, outside);
+            createdSymlink = true;
+        } catch (UnsupportedOperationException | SecurityException | java.io.IOException ignored) {
+            // Skip symlink assertion only on filesystems without symlink support.
+        }
+
+        List<String> entries = new ArrayList<>(List.of(
+                "Wait... What.nbs",
+                "summer-vibes.nbs",
+                "ambient/rainy day.nbs",
+                "songs/Summer-Vibes.NBS",
+                "sub\\..\\..\\escape.nbs",
+                "C:\\Windows\\song.nbs"
+        ));
+        if (createdSymlink) {
+            entries.add("escape_link.nbs");
+        }
+
+        PluginConfig cfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, entries);
+        PlaylistSnapshot snap = PlaylistLoader.load(1L, cfg, songsDir);
+
+        assertEquals(3, snap.loadedCount());
+        assertTrue(snap.results().get(0).loaded());
+        assertTrue(snap.results().get(0).warnings().isEmpty());
+
+        // Case-insensitive matches succeed and emit clear disk-casing warnings
+        assertTrue(snap.results().get(1).loaded());
+        assertTrue(snap.results().get(1).warnings().stream().anyMatch(w -> w.contains("Summer-Vibes.NBS")));
+        assertTrue(snap.results().get(2).loaded());
+        assertEquals("Ambient/Rainy Day.nbs", snap.results().get(2).song().fileName());
+        assertTrue(snap.results().get(2).warnings().stream().anyMatch(w -> w.contains("Ambient/Rainy Day.nbs")));
+
+        // Leading 'songs/' prefix provides actionable hint
+        assertFalse(snap.results().get(3).loaded());
+        assertTrue(snap.results().get(3).errorMessage().contains("songs/"));
+
+        // Windows traversal and drive prefix are rejected
+        assertFalse(snap.results().get(4).loaded());
+        assertTrue(snap.results().get(4).errorMessage().toLowerCase().contains("traversal"));
+        assertFalse(snap.results().get(5).loaded());
+        assertTrue(snap.results().get(5).errorMessage().toLowerCase().contains("traversal"));
+
+        if (createdSymlink) {
+            assertFalse(snap.results().get(6).loaded());
+            assertTrue(snap.results().get(6).errorMessage().contains("escapes"));
+        }
+
+        // Diagnostic discovery lists valid in-root .nbs files without ever auto-loading them
+        assertTrue(snap.availableSongs().contains("Wait... What.nbs"));
+        assertTrue(snap.availableSongs().contains("Summer-Vibes.NBS"));
+        assertTrue(snap.availableSongs().contains("Ambient/Rainy Day.nbs"));
+        assertFalse(snap.availableSongs().contains("escape_link.nbs"));
+
+        // Ambiguous case-only collision on case-sensitive filesystems reports explicit error
+        Path conflictDir = tempDir.resolve("case-conflict");
+        Files.createDirectories(conflictDir);
+        Path lower = conflictDir.resolve("theme.nbs");
+        Path upper = conflictDir.resolve("Theme.nbs");
+        Files.write(lower, songBytes);
+        Files.write(upper, songBytes);
+        if (!Files.isSameFile(lower, upper)) {
+            PluginConfig ambigCfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, List.of("THEME.nbs", "theme.nbs"));
+            PlaylistSnapshot ambigSnap = PlaylistLoader.load(2L, ambigCfg, conflictDir);
+            assertFalse(ambigSnap.results().get(0).loaded());
+            assertTrue(ambigSnap.results().get(0).errorMessage().contains("Ambiguous"));
+            assertTrue(ambigSnap.results().get(1).loaded(), "Exact-case match must always win");
+        }
     }
 }
