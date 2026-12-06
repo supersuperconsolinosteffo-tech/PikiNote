@@ -139,17 +139,31 @@ public final class PlaybackManager {
     }
 
     /**
-     * Atomically applies a newly loaded {@link PlaylistSnapshot} if its generation is still current.
-     * Clears any active global pause and stops every existing player session first so reload can never
-     * leak tasks or produce overlapping music. When resuming from a global pause, online players whose
-     * paused song remains in the reloaded playlist continue from their preserved playback position;
-     * players who joined while paused (or whose song was removed) start from song 0, tick 0.
+     * Atomically applies a newly loaded {@link PlaylistSnapshot} if its generation is still current,
+     * clearing any active global pause (used by {@code /pikinote reload} and startup).
      *
      * @return {@code true} if this snapshot was applied, or {@code false} if superseded by a newer reload or pause.
      */
     public synchronized boolean applyReloadSnapshot(
             PlaylistSnapshot newSnapshot,
             Collection<? extends PlayerTarget> onlinePlayers
+    ) {
+        return applyReloadSnapshot(newSnapshot, onlinePlayers, true);
+    }
+
+    /**
+     * Atomically applies a newly loaded {@link PlaylistSnapshot} if its generation is still current.
+     * Clears every existing player session first so reload can never leak tasks or produce overlapping music.
+     * When {@code clearGlobalPause} is {@code false} and playback is currently globally paused, the new
+     * playlist snapshot is stored immediately without scheduling tasks or playing any sound; paused cursors
+     * whose songs remain in the updated playlist stay preserved until {@code /pikinote reload}.
+     *
+     * @return {@code true} if this snapshot was applied, or {@code false} if superseded by a newer reload or pause.
+     */
+    public synchronized boolean applyReloadSnapshot(
+            PlaylistSnapshot newSnapshot,
+            Collection<? extends PlayerTarget> onlinePlayers,
+            boolean clearGlobalPause
     ) {
         Objects.requireNonNull(newSnapshot, "newSnapshot");
         Objects.requireNonNull(onlinePlayers, "onlinePlayers");
@@ -169,11 +183,27 @@ public final class PlaybackManager {
             }
         }
 
-        globallyPaused = false;
+        boolean keepPaused = wasGloballyPaused && !clearGlobalPause;
+        globallyPaused = keepPaused;
         currentSnapshot.set(newSnapshot);
         stopAll();
 
         if (!newSnapshot.config().autoPlayOnJoin() || !newSnapshot.hasSongs()) {
+            return true;
+        }
+
+        if (keepPaused) {
+            for (PlayerTarget target : onlinePlayers) {
+                if (target != null && target.sink().isOnline()) {
+                    PlayerSession.SavedPosition saved = savedPositions.get(target.playerId());
+                    if (saved != null) {
+                        PlayerSession session = registerSession(target, newSnapshot);
+                        if (!session.initPausedAt(saved)) {
+                            sessions.remove(target.playerId(), session);
+                        }
+                    }
+                }
+            }
             return true;
         }
 

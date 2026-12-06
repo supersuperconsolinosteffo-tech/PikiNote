@@ -15,6 +15,7 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.TextComponent;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
 import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.Test;
 
@@ -92,21 +93,23 @@ class PikiNoteCommandTest {
         cmd.onCommand(regularPlayer, DUMMY_COMMAND, "pikinote", new String[] {"reload"});
         cmd.onCommand(regularPlayer, DUMMY_COMMAND, "pikinote", new String[] {"info"});
         cmd.onCommand(regularPlayer, DUMMY_COMMAND, "pikinote", new String[] {"stop"});
+        cmd.onCommand(regularPlayer, DUMMY_COMMAND, "pikinote", new String[] {"playlist"});
         cmd.onCommand(regularPlayer, DUMMY_COMMAND, "pikinote", new String[0]);
 
         assertFalse(reloadCalled.get(), "Unauthorized player must never trigger reload");
         assertFalse(manager.isGloballyPaused(), "Unauthorized player must never trigger global pause");
-        assertEquals(4, messages.size());
+        assertEquals(5, messages.size());
         for (String msg : messages) {
             assertTrue(msg.contains("permission") && msg.contains("pikinote.admin"), "Unexpected error: " + msg);
         }
 
         assertEquals(List.of(), cmd.onTabComplete(regularPlayer, DUMMY_COMMAND, "pikinote", new String[] {""}));
         assertEquals(List.of(), cmd.onTabComplete(regularPlayer, DUMMY_COMMAND, "pikinote", new String[] {"s"}));
+        assertEquals(List.of(), cmd.onTabComplete(regularPlayer, DUMMY_COMMAND, "pikinote", new String[] {"p"}));
     }
 
     @Test
-    void exposesReloadInfoAndStopSubcommands() throws Exception {
+    void exposesReloadInfoStopAndPlaylistSubcommands() throws Exception {
         PlaybackManager manager = new PlaybackManager();
         NbsSong okSong = NbsParser.parse("ok.nbs", new NbsTestWriter().name("Holiday Song").addNote(0, 0, 7, 45).toBytes());
         PlaylistSnapshot snapshot = new PlaylistSnapshot(
@@ -122,27 +125,71 @@ class PikiNoteCommandTest {
         );
         manager.applyReloadSnapshot(snapshot, List.of());
 
+        AtomicBoolean guiOpened = new AtomicBoolean(false);
         PikiNoteCommand cmd = new PikiNoteCommand(
                 manager,
                 new PikiNoteCommand.EnvironmentInfo("1.0.0", "1.21.11", "Paper", "1.21.11", "21.0.8"),
                 () -> 3,
-                cb -> cb.accept(new PikiNoteCommand.ReloadReport(true, snapshot, 7L, 3))
+                cb -> cb.accept(new PikiNoteCommand.ReloadReport(true, snapshot, 7L, 3)),
+                player -> guiOpened.set(true)
         );
 
         List<String> adminMessages = new ArrayList<>();
         CommandSender admin = mockSender(true, adminMessages);
 
-        // Tab completion exposes strictly reload, info, and stop
-        assertEquals(List.of("reload", "info", "stop"), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {""}));
+        // Tab completion exposes reload, info, stop, and playlist
+        assertEquals(List.of("reload", "info", "stop", "playlist"), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {""}));
         assertEquals(List.of("reload"), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {"r"}));
         assertEquals(List.of("info"), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {"i"}));
         assertEquals(List.of("stop"), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {"s"}));
+        assertEquals(List.of("playlist"), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {"p"}));
         assertEquals(List.of(), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {"skip"}));
         assertEquals(List.of(), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {"info", "extra"}));
 
         // Unknown subcommand prints usage
         cmd.onCommand(admin, DUMMY_COMMAND, "pikinote", new String[] {"skip"});
-        assertTrue(adminMessages.get(0).contains("/pikinote <reload|info|stop>"));
+        assertTrue(adminMessages.get(0).contains("/pikinote <reload|info|stop|playlist>"));
+
+        // Non-player sender (console) receives player-only message for /pikinote playlist
+        adminMessages.clear();
+        cmd.onCommand(admin, DUMMY_COMMAND, "pikinote", new String[] {"playlist"});
+        assertFalse(guiOpened.get());
+        assertTrue(adminMessages.get(0).contains("in-game player"));
+
+        // Authorized in-game Player opens playlist GUI
+        List<String> playerMsgs = new ArrayList<>();
+        Player adminPlayer = (Player) Proxy.newProxyInstance(
+                Player.class.getClassLoader(),
+                new Class<?>[] {Player.class},
+                (proxy, method, args) -> {
+                    String name = method.getName();
+                    if (name.equals("hasPermission") && args != null && args.length == 1) {
+                        return PikiNoteCommand.ADMIN_PERMISSION.equals(args[0]);
+                    }
+                    if (name.equals("sendMessage") && args != null && args.length >= 1 && args[0] instanceof Component c) {
+                        playerMsgs.add(flatten(c));
+                    }
+                    return method.getReturnType() == boolean.class ? false : null;
+                }
+        );
+        cmd.onCommand(adminPlayer, DUMMY_COMMAND, "pikinote", new String[] {"playlist"});
+        assertTrue(guiOpened.get());
+
+        // Unauthorized in-game Player cannot open playlist GUI
+        guiOpened.set(false);
+        Player regularPlayer = (Player) Proxy.newProxyInstance(
+                Player.class.getClassLoader(),
+                new Class<?>[] {Player.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("sendMessage") && args != null && args.length >= 1 && args[0] instanceof Component c) {
+                        playerMsgs.add(flatten(c));
+                    }
+                    return method.getReturnType() == boolean.class ? false : null;
+                }
+        );
+        cmd.onCommand(regularPlayer, DUMMY_COMMAND, "pikinote", new String[] {"playlist"});
+        assertFalse(guiOpened.get());
+        assertTrue(playerMsgs.stream().anyMatch(m -> m.contains("pikinote.admin")));
 
         // /pikinote info displays required fields
         adminMessages.clear();

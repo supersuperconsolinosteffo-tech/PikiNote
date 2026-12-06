@@ -12,6 +12,7 @@ import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
+import org.bukkit.entity.Player;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -25,7 +26,7 @@ import java.util.function.IntSupplier;
 
 /**
  * Handles the administrative {@code /pikinote} command with subcommands:
- * {@code /pikinote reload}, {@code /pikinote info}, and {@code /pikinote stop}.
+ * {@code /pikinote reload}, {@code /pikinote info}, {@code /pikinote stop}, and {@code /pikinote playlist}.
  * <p>
  * All subcommands and tab completions require {@code pikinote.admin} (default: OP only).
  */
@@ -33,7 +34,7 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
 
     public static final String ADMIN_PERMISSION = "pikinote.admin";
     public static final String TARGET_MINECRAFT_VERSION = "1.21.11";
-    private static final List<String> SUBCOMMANDS = List.of("reload", "info", "stop");
+    private static final List<String> SUBCOMMANDS = List.of("reload", "info", "stop", "playlist");
 
     /**
      * Outcome delivered to the command sender once an asynchronous reload finishes.
@@ -62,6 +63,7 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
     private final EnvironmentInfo environment;
     private final IntSupplier onlinePlayerCountSupplier;
     private final Consumer<Consumer<ReloadReport>> asyncReloadTrigger;
+    private final Consumer<Player> playlistGuiOpener;
 
     public PikiNoteCommand(
             PlaybackManager playbackManager,
@@ -69,10 +71,21 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
             IntSupplier onlinePlayerCountSupplier,
             Consumer<Consumer<ReloadReport>> asyncReloadTrigger
     ) {
+        this(playbackManager, environment, onlinePlayerCountSupplier, asyncReloadTrigger, null);
+    }
+
+    public PikiNoteCommand(
+            PlaybackManager playbackManager,
+            EnvironmentInfo environment,
+            IntSupplier onlinePlayerCountSupplier,
+            Consumer<Consumer<ReloadReport>> asyncReloadTrigger,
+            @Nullable Consumer<Player> playlistGuiOpener
+    ) {
         this.playbackManager = Objects.requireNonNull(playbackManager, "playbackManager");
         this.environment = Objects.requireNonNull(environment, "environment");
         this.onlinePlayerCountSupplier = Objects.requireNonNull(onlinePlayerCountSupplier, "onlinePlayerCountSupplier");
         this.asyncReloadTrigger = Objects.requireNonNull(asyncReloadTrigger, "asyncReloadTrigger");
+        this.playlistGuiOpener = playlistGuiOpener;
     }
 
     @Override
@@ -100,6 +113,7 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
             case "reload" -> handleReload(sender);
             case "info" -> handleInfo(sender);
             case "stop" -> handleStop(sender);
+            case "playlist" -> handlePlaylist(sender);
             default -> sendUsage(sender, label);
         }
         return true;
@@ -123,6 +137,20 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
             }
         }
         return matches;
+    }
+
+    private void handlePlaylist(CommandSender sender) {
+        if (!(sender instanceof Player player)) {
+            sender.sendMessage(prefix()
+                    .append(Component.text("/pikinote playlist can only be opened by an in-game player.", NamedTextColor.RED)));
+            return;
+        }
+        if (playlistGuiOpener == null) {
+            sender.sendMessage(prefix()
+                    .append(Component.text("Playlist GUI is not available.", NamedTextColor.RED)));
+            return;
+        }
+        playlistGuiOpener.accept(player);
     }
 
     private void handleStop(CommandSender sender) {
@@ -371,7 +399,7 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
 
     private void sendUsage(CommandSender sender, String label) {
         sender.sendMessage(prefix()
-                .append(Component.text("Usage: /" + label + " <reload|info|stop>", NamedTextColor.YELLOW)));
+                .append(Component.text("Usage: /" + label + " <reload|info|stop|playlist>", NamedTextColor.YELLOW)));
     }
 
     private static Component prefix() {

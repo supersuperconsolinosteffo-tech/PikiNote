@@ -15,7 +15,8 @@ public record PluginConfig(
         long songGapTicks,
         String soundCategory,
         boolean transposeOutOfRangeNotes,
-        List<String> playlist
+        List<String> playlist,
+        boolean autoDiscoverSongs
 ) {
     /** Empty default playlist — server administrators supply and configure their own {@code .nbs} files. */
     public static final List<String> DEFAULT_PLAYLIST = List.of();
@@ -26,6 +27,7 @@ public record PluginConfig(
     public static final long DEFAULT_SONG_GAP_TICKS = 0L;
     public static final String DEFAULT_SOUND_CATEGORY = "RECORDS";
     public static final boolean DEFAULT_TRANSPOSE_OUT_OF_RANGE = true;
+    public static final boolean DEFAULT_AUTO_DISCOVER_SONGS = true;
 
     public PluginConfig {
         if (!Float.isFinite(volume) || volume < 0.0f || volume > PitchConverter.MAX_MASTER_VOLUME) {
@@ -41,6 +43,27 @@ public record PluginConfig(
         playlist = List.copyOf(Objects.requireNonNull(playlist, "playlist"));
     }
 
+    public PluginConfig(
+            boolean autoPlayOnJoin,
+            float volume,
+            long joinDelayTicks,
+            long songGapTicks,
+            String soundCategory,
+            boolean transposeOutOfRangeNotes,
+            List<String> playlist
+    ) {
+        this(
+                autoPlayOnJoin,
+                volume,
+                joinDelayTicks,
+                songGapTicks,
+                soundCategory,
+                transposeOutOfRangeNotes,
+                playlist,
+                DEFAULT_AUTO_DISCOVER_SONGS
+        );
+    }
+
     public static PluginConfig defaults() {
         return new PluginConfig(
                 DEFAULT_AUTO_PLAY_ON_JOIN,
@@ -49,7 +72,8 @@ public record PluginConfig(
                 DEFAULT_SONG_GAP_TICKS,
                 DEFAULT_SOUND_CATEGORY,
                 DEFAULT_TRANSPOSE_OUT_OF_RANGE,
-                DEFAULT_PLAYLIST
+                DEFAULT_PLAYLIST,
+                DEFAULT_AUTO_DISCOVER_SONGS
         );
     }
 }

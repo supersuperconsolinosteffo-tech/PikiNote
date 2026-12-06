@@ -168,6 +168,11 @@ public final class PaperConfigReader {
             playlist = PluginConfig.DEFAULT_PLAYLIST;
         }
 
+        boolean autoDiscoverSongs = yaml.getBoolean(
+                "auto-discover-songs",
+                PluginConfig.DEFAULT_AUTO_DISCOVER_SONGS
+        );
+
         PluginConfig config = new PluginConfig(
                 autoPlay,
                 volume,
@@ -175,7 +180,8 @@ public final class PaperConfigReader {
                 songGapTicks,
                 category.name(),
                 transposeOutOfRange,
-                playlist
+                playlist,
+                autoDiscoverSongs
         );
         return new ReadResult(config, issues, fatalPlaylistError);
     }

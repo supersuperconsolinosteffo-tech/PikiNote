@@ -1,19 +1,26 @@
 package dev.pikinote;
 
+import dev.pikinote.gui.PlaylistGuiState;
 import dev.pikinote.nbs.NbsSong;
 import dev.pikinote.paper.PaperConfigReader;
+import dev.pikinote.paper.PaperConfigWriter;
 import dev.pikinote.paper.PaperEntityTaskScheduler;
 import dev.pikinote.paper.PaperInstrumentMapper;
 import dev.pikinote.paper.PaperSoundSink;
 import dev.pikinote.paper.PikiNoteCommand;
 import dev.pikinote.paper.PlayerConnectionListener;
+import dev.pikinote.paper.PlaylistGuiManager;
 import dev.pikinote.playback.PlaybackManager;
 import dev.pikinote.playback.PlayerTarget;
 import dev.pikinote.playback.PlaylistLoader;
 import dev.pikinote.playback.PlaylistSnapshot;
 import dev.pikinote.playback.PluginConfig;
+import dev.pikinote.playback.SongLibrary;
 import dev.pikinote.playback.TrackLoadResult;
 import io.papermc.paper.plugin.configuration.PluginMeta;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextDecoration;
 import org.bukkit.SoundCategory;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.entity.Player;
@@ -35,20 +42,24 @@ import java.util.function.Consumer;
  */
 public final class PikiNotePlugin extends JavaPlugin {
 
+    private final Object configWriteLock = new Object();
     private PlaybackManager playbackManager;
+    private PlaylistGuiManager playlistGuiManager;
     private volatile boolean shuttingDown = false;
 
     @Override
     public void onEnable() {
         shuttingDown = false;
         playbackManager = new PlaybackManager();
+        playlistGuiManager = new PlaylistGuiManager(this, this::savePlaylistAsync);
 
-        // Register listener immediately; players joining after initial async load finishes begin automatically,
+        // Register listeners immediately; players joining after initial async load finishes begin automatically,
         // and any player already online when initial async load finishes is started inside applyReloadSnapshot.
         getServer().getPluginManager().registerEvents(
                 new PlayerConnectionListener(playbackManager, this::createPlayerTarget),
                 this
         );
+        getServer().getPluginManager().registerEvents(playlistGuiManager, this);
 
         PluginMeta meta = getPluginMeta();
         PikiNoteCommand.EnvironmentInfo envInfo = new PikiNoteCommand.EnvironmentInfo(
@@ -63,7 +74,8 @@ public final class PikiNotePlugin extends JavaPlugin {
                 playbackManager,
                 envInfo,
                 () -> getServer().getOnlinePlayers().size(),
-                this::reloadAsync
+                this::reloadAsync,
+                this::openPlaylistGuiAsync
         );
 
         PluginCommand pluginCommand = getCommand("pikinote");
@@ -81,6 +93,9 @@ public final class PikiNotePlugin extends JavaPlugin {
     @Override
     public void onDisable() {
         shuttingDown = true;
+        if (playlistGuiManager != null) {
+            playlistGuiManager.closeAll(getServer().getOnlinePlayers());
+        }
         getServer().getAsyncScheduler().cancelTasks(this);
         getServer().getGlobalRegionScheduler().cancelTasks(this);
         if (playbackManager != null) {
@@ -139,6 +154,135 @@ public final class PikiNotePlugin extends JavaPlugin {
                 }
                 if (callback != null) {
                     callback.accept(new PikiNoteCommand.ReloadReport(applied, snapshot, durationMillis, activeAfter));
+                }
+            });
+        });
+    }
+
+    /**
+     * Scans valid {@code .nbs} songs in {@code plugins/PikiNote/songs/} asynchronously and opens the
+     * global playlist management inventory GUI on the requesting player's entity scheduler.
+     */
+    public void openPlaylistGuiAsync(Player player) {
+        if (shuttingDown || !isEnabled() || player == null || !player.isOnline()) {
+            return;
+        }
+        Path songsDir = getDataPath().resolve("songs");
+        boolean transposeOutOfRange = playbackManager.currentSnapshot()
+                .map(s -> s.config().transposeOutOfRangeNotes())
+                .orElse(PluginConfig.DEFAULT_TRANSPOSE_OUT_OF_RANGE);
+
+        player.sendMessage(Component.text("[PikiNote] ", NamedTextColor.GOLD, TextDecoration.BOLD)
+                .append(Component.text("Loading playlist editor...", NamedTextColor.GRAY)));
+
+        getServer().getAsyncScheduler().runNow(this, ignored -> {
+            if (shuttingDown || !isEnabled()) {
+                return;
+            }
+            SongLibrary library = PlaylistLoader.scanLibrary(songsDir, transposeOutOfRange);
+            PlaylistSnapshot current = playbackManager.currentSnapshot().orElse(null);
+            boolean paused = playbackManager.isGloballyPaused();
+            PlaylistGuiState state = PlaylistGuiState.fromSnapshot(current, library, paused);
+
+            if (shuttingDown || !isEnabled()) {
+                return;
+            }
+            player.getScheduler().run(this, task -> {
+                if (!shuttingDown && isEnabled() && player.isOnline() && playlistGuiManager != null) {
+                    playlistGuiManager.openSession(player, state);
+                }
+            }, null);
+        });
+    }
+
+    /**
+     * Persists {@code newPlaylist} to {@code plugins/PikiNote/config.yml} off the main thread while
+     * preserving all unrelated config settings, re-reads and validates through the existing loader pipeline,
+     * and atomically updates active playback without clearing an active global pause ({@code /pikinote stop}).
+     */
+    public void savePlaylistAsync(List<String> newPlaylist, Consumer<PlaylistGuiManager.SaveOutcome> callback) {
+        long startNanos = System.nanoTime();
+        Path dataDir = getDataPath();
+        Path configPath = dataDir.resolve("config.yml");
+        Path songsDir = dataDir.resolve("songs");
+        List<String> snapshotOrder = List.copyOf(newPlaylist);
+
+        getServer().getAsyncScheduler().runNow(this, ignored -> {
+            if (shuttingDown || !isEnabled()) {
+                return;
+            }
+
+            final long generation;
+            final PaperConfigReader.ReadResult configResult;
+            final PlaylistSnapshot snapshot;
+            synchronized (configWriteLock) {
+                ensureDefaultConfigFile(dataDir, configPath);
+                PaperConfigWriter.SaveResult writeResult = PaperConfigWriter.savePlaylist(configPath, snapshotOrder);
+                if (!writeResult.success()) {
+                    long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    getLogger().warning("Failed to save playlist from GUI: " + writeResult.errorMessage());
+                    if (!shuttingDown && isEnabled() && callback != null) {
+                        getServer().getGlobalRegionScheduler().execute(this, () -> callback.accept(
+                                new PlaylistGuiManager.SaveOutcome(
+                                        false,
+                                        false,
+                                        playbackManager.isGloballyPaused(),
+                                        writeResult.errorMessage(),
+                                        null,
+                                        elapsed,
+                                        playbackManager.activeSessionCount()
+                                )
+                        ));
+                    }
+                    return;
+                }
+
+                generation = playbackManager.nextReloadGeneration();
+                configResult = PaperConfigReader.readWithDiagnostics(configPath, getLogger());
+                snapshot = PlaylistLoader.load(
+                        generation,
+                        configResult.config(),
+                        songsDir,
+                        configResult.issues(),
+                        !configResult.fatalError()
+                );
+            }
+
+            long durationMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            if (shuttingDown || !isEnabled()) {
+                return;
+            }
+
+            getServer().getGlobalRegionScheduler().execute(this, () -> {
+                if (shuttingDown || !isEnabled()) {
+                    return;
+                }
+                SoundCategory category = PaperInstrumentMapper.resolveSoundCategory(
+                        configResult.config().soundCategory(),
+                        null
+                );
+                List<PlayerTarget> onlineTargets = new ArrayList<>();
+                for (Player online : getServer().getOnlinePlayers()) {
+                    onlineTargets.add(createPlayerTarget(online, category));
+                }
+
+                boolean applied = playbackManager.applyReloadSnapshot(snapshot, onlineTargets, false);
+                boolean pausedAfter = playbackManager.isGloballyPaused();
+                int activeAfter = playbackManager.activeSessionCount();
+                if (applied) {
+                    getLogger().info("Saved global playlist via GUI (" + snapshotOrder.size() + " entry/entries).");
+                    logSnapshotSummary(snapshot, durationMillis, activeAfter);
+                }
+                if (callback != null) {
+                    callback.accept(new PlaylistGuiManager.SaveOutcome(
+                            true,
+                            applied,
+                            pausedAfter,
+                            null,
+                            snapshot,
+                            durationMillis,
+                            activeAfter
+                    ));
                 }
             });
         });

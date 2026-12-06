@@ -9,11 +9,11 @@ authors:
 commands:
   pikinote:
     description: Administrative command for PikiNote.
-    usage: /pikinote <reload|info|stop>
+    usage: /pikinote <reload|info|stop|playlist>
     permission: pikinote.admin
     permission-message: You do not have permission to use this command.
 
 permissions:
   pikinote.admin:
-    description: Allows reloading PikiNote, pausing global playback, and viewing playback status information.
+    description: Allows reloading PikiNote, pausing global playback, managing the playlist GUI, and viewing status information.
     default: op

@@ -30,7 +30,7 @@ transpose-out-of-range-notes: true
 # Repeats indefinitely: track 1 -> track 2 -> track 3 -> track 1 -> ...
 # Leave empty ([]) to automatically load and play ALL valid .nbs files placed inside
 # plugins/PikiNote/songs/ in alphabetical order (just drop files in and run /pikinote reload).
-# Or list specific filenames below to play only those songs in your chosen order.
+# Or manage the exact playlist order in-game via /pikinote playlist, or list filenames below.
 # Wrap filenames containing special YAML characters (such as ': ', '#', '[', or quotes) in double quotes.
 # Example:
 # playlist:

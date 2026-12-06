@@ -119,17 +119,31 @@ playlist: []
 
 ## Commands & Permissions
 
-PikiNote provides three administrative subcommands (no GUIs, no player controls, no region system):
+PikiNote provides four administrative subcommands (no player controls, no region system):
 
 | Command | Permission | Description |
 |---------|------------|-------------|
 | `/pikinote reload` | `pikinote.admin` | Asynchronously reloads `config.yml` and `.nbs` files, validates every track, reports `[OK]` / `[FAIL]` / `[WARN]` per track, clears any active global pause, resumes preserved player sessions (or restarts cleanly during normal reload) without duplicates. |
 | `/pikinote info` | `pikinote.admin` | Displays plugin version, Paper/Minecraft compatibility info, loaded/failed song counts, playlist order with tempos and durations, active/paused player sessions, and playback status. |
 | `/pikinote stop` | `pikinote.admin` | Globally pauses music playback for every online player while preserving playback progress, cancels all scheduled playback tasks, silences ringing note-block sounds, and prevents joining or reconnecting players from hearing music until `/pikinote reload` is executed or the server restarts. Does not disable the plugin or modify `.nbs` files. |
+| `/pikinote playlist` | `pikinote.admin` | Opens the in-game double-chest GUI for managing the global playlist order, adding valid `.nbs` files from `plugins/PikiNote/songs/`, removing tracks (without deleting files), paginating large lists, and saving to `config.yml` without restarting. |
 
 | Permission | Default | Description |
 |------------|---------|-------------|
-| `pikinote.admin` | `op` | Grants access to `/pikinote reload`, `/pikinote info`, and `/pikinote stop` (including tab completion). Assign this permission node to staff ranks via your permissions plugin if desired. Unauthorized players receive a clear permission error. |
+| `pikinote.admin` | `op` | Grants access to `/pikinote reload`, `/pikinote info`, `/pikinote stop`, and `/pikinote playlist` (including tab completion). Assign this permission node to staff ranks via your permissions plugin if desired. Unauthorized players receive a clear permission error. |
+
+### Playlist GUI Controls (`/pikinote playlist`)
+
+- **Playlist Editor view:** Shows all draft tracks with `#1`, `#2`, `#3` position badges and stack counts (45 per page).
+  - **Left-Click:** Move track up (`#n` → `#n-1`)
+  - **Right-Click:** Move track down (`#n` → `#n+1`)
+  - **Shift + Left-Click:** Move track to top (`#1`)
+  - **Shift + Right-Click** (or **Q / Drop**): Remove track from playlist *(never deletes the `.nbs` file on disk)*
+  - **Chest (Slot 47):** Open **Add Songs** browser | **Orange Dye (Slot 48):** Clear draft playlist
+- **Add Songs view:** Shows only valid, loadable `.nbs` files from `plugins/PikiNote/songs/` (malformed files are summarized on the Info book in slot 49). Songs already in the playlist glow (`BOOK`, gold `[In Playlist]` badge + position numbers); unadded songs appear as plain `PAPER`.
+  - **Left-Click:** Add song to end | **Shift + Left-Click:** Add song at `#1` | **Right-Click / Q:** Remove from playlist
+  - **Comparator (Slot 48):** Toggle between all valid songs and only songs not yet in the playlist
+- **Shared actions:** **Arrows (Slots 45/53)** paginate | **Red Concrete (Slot 50)** / `Esc` discards unsaved changes | **Emerald Block (Slot 51)** saves atomically to `config.yml` (preserving `volume` and all other settings) and updates global playback without clearing `/pikinote stop` global pause.
 
 ---
 

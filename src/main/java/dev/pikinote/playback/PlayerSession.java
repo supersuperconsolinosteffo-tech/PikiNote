@@ -211,6 +211,34 @@ public final class PlayerSession {
     }
 
     /**
+     * Initializes this session in a paused state at {@code position} without scheduling any task or
+     * playing any sound. Used when updating the playlist snapshot while global pause ({@code /pikinote stop})
+     * remains active.
+     *
+     * @return {@code true} if the previously paused song still exists in this session's snapshot and
+     *         the cursor was preserved; {@code false} if that song was removed (session stays unstarted).
+     */
+    public synchronized boolean initPausedAt(SavedPosition position) {
+        Objects.requireNonNull(position, "position");
+        if (started || stopped || !sink.isOnline()) {
+            return false;
+        }
+        List<NbsSong> songs = snapshot.loadedSongs();
+        int matchedIndex = findMatchingSongIndex(songs, position.songFileName(), position.songIndex());
+        if (matchedIndex < 0) {
+            return false;
+        }
+        started = true;
+        paused = true;
+        initialTickExecuted = position.initialTickExecuted();
+        songIndex = matchedIndex;
+        nextFrameIndex = Math.max(0, position.nextFrameIndex());
+        songElapsedServerTicks = Math.max(0L, position.songElapsedServerTicks());
+        currentNbsTick = Math.max(0, position.currentNbsTick());
+        return true;
+    }
+
+    /**
      * Suspends scheduled playback immediately and silences ringing note-block sounds for this player
      * while preserving current song index and tick progress. Does not terminate or unregister the session.
      *

@@ -117,7 +117,7 @@ public final class PlaylistLoader {
 
         if (config.playlist().isEmpty()) {
             List<String> discovered = discoverAvailableNbsFiles(realRoot);
-            if (allowAutoDiscover && !discovered.isEmpty()) {
+            if (allowAutoDiscover && config.autoDiscoverSongs() && !discovered.isEmpty()) {
                 return loadDiscoveredPlaylist(generation, config, realRoot, safeIssues, discovered, "");
             }
             return new PlaylistSnapshot(
@@ -213,7 +213,7 @@ public final class PlaylistLoader {
             }
         }
 
-        if (allowAutoDiscover && allEntriesNotFound && !missingNames.isEmpty()) {
+        if (allowAutoDiscover && config.autoDiscoverSongs() && allEntriesNotFound && !missingNames.isEmpty()) {
             List<String> discovered = discoverAvailableNbsFiles(realRoot);
             if (!discovered.isEmpty()) {
                 String notice = buildStaleConfigNotice(missingNames, discovered.size());
@@ -237,6 +237,59 @@ public final class PlaylistLoader {
                 false,
                 ""
         );
+    }
+
+    /**
+     * Scans {@code songsDir} directly from disk and validates every discovered {@code .nbs} file
+     * using the same security checks and parser rules as {@link #load}. Safe to call off the main thread.
+     * Escaping symlinks and non-{@code .nbs} files are excluded; malformed {@code .nbs} files are returned
+     * under {@link SongLibrary#invalidSongs()} with exact failure reasons.
+     */
+    public static SongLibrary scanLibrary(Path songsDir, boolean transposeOutOfRange) {
+        Objects.requireNonNull(songsDir, "songsDir");
+        try {
+            ensureSongsDirectory(songsDir);
+        } catch (IOException ex) {
+            return new SongLibrary(
+                    List.of(),
+                    List.of(new SongLibrary.InvalidSong("<songs/>", "Failed to initialize songs directory: " + ex.getMessage()))
+            );
+        }
+
+        Path normalizedRoot = songsDir.toAbsolutePath().normalize();
+        Path realRoot;
+        try {
+            realRoot = normalizedRoot.toRealPath();
+        } catch (IOException ex) {
+            realRoot = normalizedRoot;
+        }
+
+        List<String> discovered = discoverAvailableNbsFiles(realRoot);
+        List<SongLibrary.ValidSong> valid = new ArrayList<>();
+        List<SongLibrary.InvalidSong> invalid = new ArrayList<>();
+
+        for (String relativePath : discovered) {
+            Path candidate = realRoot.resolve(relativePath);
+            Path realTarget;
+            try {
+                realTarget = candidate.toRealPath();
+            } catch (IOException ex) {
+                invalid.add(new SongLibrary.InvalidSong(relativePath, "I/O error resolving file: " + ex.getMessage()));
+                continue;
+            }
+            if (!realTarget.startsWith(realRoot) || realTarget.equals(realRoot)) {
+                invalid.add(new SongLibrary.InvalidSong(relativePath, "Resolved path escapes plugins/PikiNote/songs/"));
+                continue;
+            }
+            ParseOutcome outcome = parseSingleFile(realTarget, relativePath, transposeOutOfRange);
+            if (outcome.song() != null) {
+                valid.add(new SongLibrary.ValidSong(relativePath, outcome.song(), outcome.warnings()));
+            } else {
+                invalid.add(new SongLibrary.InvalidSong(relativePath, outcome.errorMessage()));
+            }
+        }
+
+        return new SongLibrary(valid, invalid);
     }
 
     private static PlaylistSnapshot loadDiscoveredPlaylist(
