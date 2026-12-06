@@ -1,0 +1,560 @@
+package dev.pikinote.playback;
+
+import dev.pikinote.nbs.NbsParser;
+import dev.pikinote.nbs.NbsSong;
+import dev.pikinote.nbs.PlayableNote;
+import dev.pikinote.nbs.VanillaInstrument;
+import dev.pikinote.testutil.NbsTestWriter;
+import org.junit.jupiter.api.Test;
+
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.PriorityQueue;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class PlaybackEngineTest {
+
+    private static Path repoRoot() {
+        String configured = System.getProperty("pikinote.repoRoot");
+        return configured != null ? Path.of(configured) : Path.of("").toAbsolutePath();
+    }
+
+    private record PlayedEvent(long serverTick, UUID playerId, PlayableNote note, float masterVolume) {
+    }
+
+    private static final class FakeHandle implements ScheduledHandle {
+        final long id;
+        final long executeAtTick;
+        final Runnable task;
+        final Runnable onRetired;
+        boolean cancelled = false;
+        boolean executed = false;
+
+        FakeHandle(long id, long executeAtTick, Runnable task, Runnable onRetired) {
+            this.id = id;
+            this.executeAtTick = executeAtTick;
+            this.task = task;
+            this.onRetired = onRetired;
+        }
+
+        @Override
+        public void cancel() {
+            cancelled = true;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return cancelled;
+        }
+
+        boolean isPending() {
+            return !cancelled && !executed;
+        }
+    }
+
+    private static final class FakeClock {
+        private long now = 0L;
+        private final AtomicLong idGen = new AtomicLong();
+        private final PriorityQueue<FakeHandle> queue = new PriorityQueue<>(
+                Comparator.comparingLong((FakeHandle h) -> h.executeAtTick).thenComparingLong(h -> h.id)
+        );
+        private final List<FakeHandle> allHandles = new ArrayList<>();
+
+        long now() {
+            return now;
+        }
+
+        FakeHandle schedule(long delayTicks, Runnable task, Runnable onRetired) {
+            long target = now + Math.max(0L, delayTicks);
+            FakeHandle handle = new FakeHandle(idGen.incrementAndGet(), target, task, onRetired);
+            queue.add(handle);
+            allHandles.add(handle);
+            return handle;
+        }
+
+        void advanceTo(long targetTick) {
+            assertTrue(targetTick >= now, "Cannot move clock backwards");
+            while (!queue.isEmpty() && queue.peek().executeAtTick <= targetTick) {
+                FakeHandle next = queue.poll();
+                if (next.cancelled) {
+                    continue;
+                }
+                now = next.executeAtTick;
+                next.executed = true;
+                next.task.run();
+            }
+            now = targetTick;
+        }
+
+        int pendingTaskCount() {
+            int count = 0;
+            for (FakeHandle h : queue) {
+                if (h.isPending()) {
+                    count++;
+                }
+            }
+            return count;
+        }
+    }
+
+    private static final class FakePlayer {
+        final UUID id = UUID.randomUUID();
+        final FakeClock clock;
+        final List<PlayedEvent> events = new ArrayList<>();
+        final List<FakeHandle> scheduledHandles = new ArrayList<>();
+        final AtomicInteger wakeUps = new AtomicInteger();
+        boolean online = true;
+        boolean retired = false;
+
+        FakePlayer(FakeClock clock) {
+            this.clock = clock;
+        }
+
+        PlayerTarget target() {
+            SoundSink sink = new SoundSink() {
+                @Override
+                public UUID playerId() {
+                    return id;
+                }
+
+                @Override
+                public boolean isOnline() {
+                    return online && !retired;
+                }
+
+                @Override
+                public void playNote(PlayableNote note, float masterVolume) {
+                    events.add(new PlayedEvent(clock.now(), id, note, masterVolume));
+                }
+            };
+            PlayerTaskScheduler scheduler = (delayTicks, task, onRetired) -> {
+                if (retired) {
+                    return null;
+                }
+                FakeHandle handle = clock.schedule(delayTicks, () -> {
+                    wakeUps.incrementAndGet();
+                    task.run();
+                }, onRetired);
+                scheduledHandles.add(handle);
+                return handle;
+            };
+            return new PlayerTarget(id, sink, scheduler);
+        }
+
+        int pendingTaskCount() {
+            int count = 0;
+            for (FakeHandle h : scheduledHandles) {
+                if (h.isPending()) {
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        void simulateRetire() {
+            retired = true;
+            online = false;
+            for (FakeHandle h : List.copyOf(scheduledHandles)) {
+                if (h.isPending()) {
+                    h.cancel();
+                    if (h.onRetired != null) {
+                        h.onRetired.run();
+                    }
+                }
+            }
+        }
+    }
+
+    private static PlaylistSnapshot loadApprovedSnapshot(long gen, PluginConfig config) throws Exception {
+        Path root = repoRoot();
+        List<NbsSong> songs = new ArrayList<>();
+        List<TrackLoadResult> results = new ArrayList<>();
+        for (String name : config.playlist()) {
+            NbsSong song = NbsParser.parse(root.resolve(name), config.transposeOutOfRangeNotes());
+            songs.add(song);
+            results.add(TrackLoadResult.success(name, song, List.of()));
+        }
+        return new PlaylistSnapshot(gen, Instant.now(), config, songs, results, List.of());
+    }
+
+    private static PlaylistSnapshot snapshotOf(long gen, PluginConfig config, NbsSong... songs) {
+        List<TrackLoadResult> results = new ArrayList<>();
+        for (NbsSong s : songs) {
+            results.add(TrackLoadResult.success(s.fileName(), s, List.of()));
+        }
+        return new PlaylistSnapshot(gen, Instant.now(), config, List.of(songs), results, List.of());
+    }
+
+    @Test
+    void playsFullApprovedPlaylistSequentiallyAndLoopsIndefinitelyFromTickZero() throws Exception {
+        FakeClock clock = new FakeClock();
+        PlaybackManager manager = new PlaybackManager();
+        PluginConfig config = new PluginConfig(true, 0.8f, 10L, 0L, "RECORDS", true, PluginConfig.DEFAULT_PLAYLIST);
+        long gen = manager.nextReloadGeneration();
+        assertTrue(manager.applyReloadSnapshot(loadApprovedSnapshot(gen, config), List.of()));
+
+        FakePlayer alice = new FakePlayer(clock);
+        assertTrue(manager.handlePlayerJoin(alice.target()));
+        assertEquals(1, manager.activeSessionCount());
+        assertEquals(1, alice.pendingTaskCount());
+
+        // Before join delay completes (tick 9), nothing has played yet.
+        clock.advanceTo(9L);
+        assertTrue(alice.events.isEmpty());
+
+        // At tick 10 (joinDelayTicks), Song 0 (Jingle Bells) MUST start at exact NBS tick 0 (2 simultaneous notes).
+        clock.advanceTo(10L);
+        assertEquals(2, alice.events.size());
+        assertEquals(10L, alice.events.get(0).serverTick());
+        assertEquals(10L, alice.events.get(1).serverTick());
+        assertEquals(0.8f, alice.events.get(0).masterVolume());
+        assertEquals("jingle_bells_starlight.nbs", manager.sessionStatus(alice.id).orElseThrow().songFileName());
+        assertEquals(0, manager.sessionStatus(alice.id).orElseThrow().currentNbsTick());
+
+        // Jingle Bells final chord plays at tick 10 + 256*2 = 522 (total 150 notes).
+        clock.advanceTo(522L);
+        assertEquals(150, alice.events.size());
+        assertEquals("jingle_bells_starlight.nbs", manager.sessionStatus(alice.id).orElseThrow().songFileName());
+        assertEquals(256, manager.sessionStatus(alice.id).orElseThrow().currentNbsTick());
+
+        // At tick 10 + 514 = 524, seamless transition to Song 1 (We Wish You a Merry Christmas), tick 0 (2 notes).
+        clock.advanceTo(524L);
+        assertEquals(152, alice.events.size());
+        assertEquals("We-Wish-You-A-Merry-Christmas.nbs", manager.sessionStatus(alice.id).orElseThrow().songFileName());
+        assertEquals(0, manager.sessionStatus(alice.id).orElseThrow().currentNbsTick());
+
+        // Song 1 finishes after 386 ticks => tick 524 + 386 = 910 transitions to Song 2 (Deck the Halls).
+        clock.advanceTo(909L);
+        assertEquals(150 + 131, alice.events.size());
+        clock.advanceTo(910L);
+        assertEquals(150 + 131 + 2, alice.events.size());
+        assertEquals("Deck-The-Halls.nbs", manager.sessionStatus(alice.id).orElseThrow().songFileName());
+        assertEquals(0, manager.sessionStatus(alice.id).orElseThrow().currentNbsTick());
+
+        // Song 2 finishes after 530 ticks => tick 910 + 530 = 1440 loops back to Song 0 (Jingle Bells), tick 0!
+        clock.advanceTo(1439L);
+        int oneFullCycleNotes = 150 + 131 + 177;
+        assertEquals(oneFullCycleNotes, alice.events.size());
+        clock.advanceTo(1440L);
+        assertEquals(oneFullCycleNotes + 2, alice.events.size());
+        assertEquals("jingle_bells_starlight.nbs", manager.sessionStatus(alice.id).orElseThrow().songFileName());
+        assertEquals(0, manager.sessionStatus(alice.id).orElseThrow().currentNbsTick());
+
+        // Run a second complete cycle and verify exact note count & only 1 active scheduled task.
+        clock.advanceTo(1440L + 514L + 386L + 530L - 1L);
+        assertEquals(oneFullCycleNotes * 2, alice.events.size());
+        assertEquals(1, alice.pendingTaskCount());
+        assertEquals(1, clock.pendingTaskCount());
+
+        // Verify efficient scheduling: wake-ups equal active frames + transitions, far fewer than total notes or ticks!
+        int totalNotesPlayed = alice.events.size(); // 916 notes over 2869 server ticks
+        assertTrue(alice.wakeUps.get() < totalNotesPlayed / 2,
+                "Expected far fewer wake-ups than individual notes, got " + alice.wakeUps.get());
+    }
+
+    @Test
+    void dispatchesSimultaneousNotesInSingleWakeUpAndSkipsEmptyTicks() throws Exception {
+        byte[] data = new NbsTestWriter()
+                .tempoHundredths(1000)
+                .songLength(500)
+                .addNote(0, 0, 0, 45)
+                .addNote(0, 1, 1, 39)
+                .addNote(0, 2, 7, 50)
+                .addNote(0, 3, 15, 57)
+                .addNote(500, 0, 7, 45) // 499 empty ticks between tick 0 and tick 500!
+                .toBytes();
+        NbsSong song = NbsParser.parse("sparse.nbs", data);
+
+        FakeClock clock = new FakeClock();
+        PlaybackManager manager = new PlaybackManager();
+        PluginConfig cfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, List.of("sparse.nbs"));
+        manager.applyReloadSnapshot(snapshotOf(manager.nextReloadGeneration(), cfg, song), List.of());
+
+        FakePlayer player = new FakePlayer(clock);
+        manager.handlePlayerJoin(player.target());
+
+        clock.advanceTo(0L);
+        assertEquals(1, player.wakeUps.get());
+        assertEquals(4, player.events.size(), "All 4 simultaneous notes must fire on single wake-up");
+        assertEquals(1, player.pendingTaskCount());
+
+        // During 499 empty NBS ticks (server ticks 1..999), ZERO wake-ups occur.
+        clock.advanceTo(999L);
+        assertEquals(1, player.wakeUps.get());
+        assertEquals(4, player.events.size());
+
+        // Tick 500 (server tick 1000) fires on the 2nd wake-up.
+        clock.advanceTo(1000L);
+        assertEquals(2, player.wakeUps.get());
+        assertEquals(5, player.events.size());
+        assertEquals(VanillaInstrument.BELL, player.events.get(4).note().instrument());
+    }
+
+    @Test
+    void honorsOptionalSongGapTicksBetweenSongs() throws Exception {
+        byte[] s1 = new NbsTestWriter().songLength(2).tempoHundredths(1000).addNote(0, 0, 0, 45).addNote(2, 0, 0, 47).toBytes();
+        byte[] s2 = new NbsTestWriter().songLength(2).tempoHundredths(1000).addNote(0, 0, 7, 50).toBytes();
+        NbsSong song1 = NbsParser.parse("s1.nbs", s1);
+        NbsSong song2 = NbsParser.parse("s2.nbs", s2);
+
+        FakeClock clock = new FakeClock();
+        PlaybackManager manager = new PlaybackManager();
+        PluginConfig cfg = new PluginConfig(true, 1.0f, 0L, 20L, "RECORDS", true, List.of("s1.nbs", "s2.nbs"));
+        manager.applyReloadSnapshot(snapshotOf(manager.nextReloadGeneration(), cfg, song1, song2), List.of());
+
+        FakePlayer p = new FakePlayer(clock);
+        manager.handlePlayerJoin(p.target());
+
+        // song1 ticks: 0 -> server 0, 2 -> server 4, duration = 3 NBS ticks = 6 server ticks + 20 gap = server 26
+        clock.advanceTo(25L);
+        assertEquals(2, p.events.size());
+        assertEquals(0L, p.events.get(0).serverTick());
+        assertEquals(4L, p.events.get(1).serverTick());
+
+        clock.advanceTo(26L);
+        assertEquals(3, p.events.size());
+        assertEquals(26L, p.events.get(2).serverTick());
+        assertEquals(VanillaInstrument.BELL, p.events.get(2).note().instrument());
+    }
+
+    @Test
+    void maintainsCompletelyIndependentPlaybackAcrossThreeConcurrentPlayers() throws Exception {
+        FakeClock soloClock = new FakeClock();
+        PlaybackManager soloManager = new PlaybackManager();
+        PluginConfig cfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, PluginConfig.DEFAULT_PLAYLIST);
+        soloManager.applyReloadSnapshot(loadApprovedSnapshot(soloManager.nextReloadGeneration(), cfg), List.of());
+        FakePlayer baselineAlice = new FakePlayer(soloClock);
+        soloManager.handlePlayerJoin(baselineAlice.target());
+        soloClock.advanceTo(1500L);
+
+        // Multi-player run: Alice joins at 0, Bob joins at 400, Charlie joins at 950.
+        FakeClock clock = new FakeClock();
+        PlaybackManager manager = new PlaybackManager();
+        manager.applyReloadSnapshot(loadApprovedSnapshot(manager.nextReloadGeneration(), cfg), List.of());
+
+        FakePlayer alice = new FakePlayer(clock);
+        manager.handlePlayerJoin(alice.target());
+
+        clock.advanceTo(400L);
+        FakePlayer bob = new FakePlayer(clock);
+        manager.handlePlayerJoin(bob.target());
+
+        // Bob starts at song 0, tick 0 while Alice is mid-way through song 0 (NBS tick 200).
+        clock.advanceTo(400L);
+        assertEquals("jingle_bells_starlight.nbs", manager.sessionStatus(bob.id).orElseThrow().songFileName());
+        assertEquals(0, manager.sessionStatus(bob.id).orElseThrow().currentNbsTick());
+        assertEquals(200, manager.sessionStatus(alice.id).orElseThrow().currentNbsTick());
+
+        // Advance to tick 950: Alice is in Song 2 (Deck the Halls), Bob is in Song 1 (We Wish You a Merry Christmas).
+        clock.advanceTo(950L);
+        FakePlayer charlie = new FakePlayer(clock);
+        manager.handlePlayerJoin(charlie.target());
+        clock.advanceTo(950L);
+
+        assertEquals(3, manager.activeSessionCount());
+        assertEquals(3, clock.pendingTaskCount());
+        assertEquals("Deck-The-Halls.nbs", manager.sessionStatus(alice.id).orElseThrow().songFileName());
+        assertEquals("We-Wish-You-A-Merry-Christmas.nbs", manager.sessionStatus(bob.id).orElseThrow().songFileName());
+        assertEquals("jingle_bells_starlight.nbs", manager.sessionStatus(charlie.id).orElseThrow().songFileName());
+        assertEquals(0, manager.sessionStatus(charlie.id).orElseThrow().currentNbsTick());
+
+        // Verify strictly player-targeted sinks (no cross-player leakage).
+        assertTrue(alice.events.stream().allMatch(e -> e.playerId().equals(alice.id)));
+        assertTrue(bob.events.stream().allMatch(e -> e.playerId().equals(bob.id)));
+        assertTrue(charlie.events.stream().allMatch(e -> e.playerId().equals(charlie.id)));
+
+        // Advance to tick 1500 and confirm Alice's full event history is 100% identical to solo baseline!
+        clock.advanceTo(1500L);
+        assertEquals(baselineAlice.events.size(), alice.events.size());
+        for (int i = 0; i < baselineAlice.events.size(); i++) {
+            PlayedEvent expected = baselineAlice.events.get(i);
+            PlayedEvent actual = alice.events.get(i);
+            assertEquals(expected.serverTick(), actual.serverTick());
+            assertEquals(expected.note(), actual.note());
+            assertEquals(expected.masterVolume(), actual.masterVolume());
+        }
+
+        // Bob's first event happened strictly at tick 400 (matching baseline Alice shifted by +400).
+        assertEquals(400L, bob.events.get(0).serverTick());
+        assertEquals(baselineAlice.events.get(0).note(), bob.events.get(0).note());
+        // Charlie's first event happened strictly at tick 950.
+        assertEquals(950L, charlie.events.get(0).serverTick());
+        assertEquals(baselineAlice.events.get(0).note(), charlie.events.get(0).note());
+    }
+
+    @Test
+    void cleansUpOnDisconnectRetireDuplicateJoinAndDisableWithoutAffectingOtherPlayers() throws Exception {
+        FakeClock clock = new FakeClock();
+        PlaybackManager manager = new PlaybackManager();
+        PluginConfig cfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, PluginConfig.DEFAULT_PLAYLIST);
+        manager.applyReloadSnapshot(loadApprovedSnapshot(manager.nextReloadGeneration(), cfg), List.of());
+
+        FakePlayer alice = new FakePlayer(clock);
+        FakePlayer bob = new FakePlayer(clock);
+        manager.handlePlayerJoin(alice.target());
+        manager.handlePlayerJoin(bob.target());
+        clock.advanceTo(100L);
+
+        // Duplicate join for Alice replaces old session safely with ZERO duplicate tasks.
+        manager.handlePlayerJoin(alice.target());
+        assertEquals(2, manager.activeSessionCount());
+        assertEquals(1, alice.pendingTaskCount());
+        assertEquals(2, clock.pendingTaskCount());
+
+        // Alice disconnects mid-song.
+        int aliceEventsAtQuit = alice.events.size();
+        int bobEventsAtAliceQuit = bob.events.size();
+        assertTrue(manager.handlePlayerQuit(alice.id));
+        assertFalse(manager.handlePlayerQuit(alice.id)); // idempotent
+        assertEquals(1, manager.activeSessionCount());
+        assertEquals(0, alice.pendingTaskCount());
+        assertTrue(manager.sessionStatus(alice.id).isEmpty());
+
+        clock.advanceTo(250L);
+        assertEquals(aliceEventsAtQuit, alice.events.size(), "Disconnected player must receive zero further notes");
+        assertTrue(bob.events.size() > bobEventsAtAliceQuit, "Remaining player must continue uninterrupted");
+
+        // Unexpected entity retirement cleans up Bob automatically.
+        bob.simulateRetire();
+        assertEquals(0, manager.activeSessionCount());
+        assertEquals(0, clock.pendingTaskCount());
+
+        // Fast reconnect: stale retire callback from old session must NOT remove new session!
+        FakePlayer charlieOld = new FakePlayer(clock);
+        manager.handlePlayerJoin(charlieOld.target());
+        FakeHandle oldHandle = charlieOld.scheduledHandles.get(0);
+
+        FakePlayer charlieNew = new FakePlayer(clock);
+        // Simulate same UUID reconnecting by building a target with charlieOld.id
+        PlayerTarget reconnectTarget = new PlayerTarget(charlieOld.id, charlieNew.target().sink(), charlieNew.target().scheduler());
+        manager.handlePlayerJoin(reconnectTarget);
+        long newSessionId = manager.sessionStatus(charlieOld.id).orElseThrow().sessionId();
+        oldHandle.onRetired.run(); // stale callback from previous session
+        assertEquals(1, manager.activeSessionCount());
+        assertEquals(newSessionId, manager.sessionStatus(charlieOld.id).orElseThrow().sessionId());
+
+        // Plugin disable stops everything cleanly.
+        manager.stopAll();
+        assertEquals(0, manager.activeSessionCount());
+        assertEquals(0, clock.pendingTaskCount());
+    }
+
+    @Test
+    void handlesReloadWithoutDuplicateSessionsAndRejectsStaleGenerations() throws Exception {
+        FakeClock clock = new FakeClock();
+        PlaybackManager manager = new PlaybackManager();
+        PluginConfig cfg1 = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, PluginConfig.DEFAULT_PLAYLIST);
+        manager.applyReloadSnapshot(loadApprovedSnapshot(manager.nextReloadGeneration(), cfg1), List.of());
+
+        FakePlayer p1 = new FakePlayer(clock);
+        FakePlayer p2 = new FakePlayer(clock);
+        manager.handlePlayerJoin(p1.target());
+        manager.handlePlayerJoin(p2.target());
+        clock.advanceTo(120L);
+
+        // Remember old pending tasks to ensure they are cancelled after reload.
+        List<FakeHandle> preReloadPending = new ArrayList<>();
+        p1.scheduledHandles.stream().filter(FakeHandle::isPending).forEach(preReloadPending::add);
+        p2.scheduledHandles.stream().filter(FakeHandle::isPending).forEach(preReloadPending::add);
+        assertEquals(2, preReloadPending.size());
+
+        // Trigger two overlapping async reloads: genA completes AFTER genB -> genA must be rejected!
+        long genA = manager.nextReloadGeneration();
+        long genB = manager.nextReloadGeneration();
+
+        PluginConfig cfgB = new PluginConfig(
+                true, 0.5f, 10L, 0L, "MUSIC", true,
+                List.of("Deck-The-Halls.nbs")
+        );
+        PlaylistSnapshot snapB = loadApprovedSnapshot(genB, cfgB);
+        PlaylistSnapshot snapA = loadApprovedSnapshot(genA, cfg1);
+
+        assertTrue(manager.applyReloadSnapshot(snapB, List.of(p1.target(), p2.target())));
+        assertFalse(manager.applyReloadSnapshot(snapA, List.of(p1.target(), p2.target())),
+                "Stale reload generation must be ignored");
+
+        // All pre-reload tasks must be cancelled; strictly 1 pending task per online player (no duplicates!).
+        assertTrue(preReloadPending.stream().allMatch(FakeHandle::isCancelled));
+        assertEquals(2, manager.activeSessionCount());
+        assertEquals(1, p1.pendingTaskCount());
+        assertEquals(1, p2.pendingTaskCount());
+        assertEquals(2, clock.pendingTaskCount());
+
+        // Manually invoke a cancelled stale runnable to ensure internal token guard rejects it too.
+        int countBeforeStale = p1.events.size();
+        preReloadPending.get(0).task.run();
+        assertEquals(countBeforeStale, p1.events.size());
+
+        // Next tick plays the newly reloaded playlist (Deck-The-Halls) at updated volume 0.5f.
+        clock.advanceTo(120L);
+        assertEquals("Deck-The-Halls.nbs", manager.sessionStatus(p1.id).orElseThrow().songFileName());
+        assertEquals(0.5f, p1.events.get(p1.events.size() - 1).masterVolume());
+
+        // Reload with auto-play-on-join=false stops all active sessions.
+        PluginConfig disabledCfg = new PluginConfig(false, 1.0f, 10L, 0L, "RECORDS", true, PluginConfig.DEFAULT_PLAYLIST);
+        assertTrue(manager.applyReloadSnapshot(
+                loadApprovedSnapshot(manager.nextReloadGeneration(), disabledCfg),
+                List.of(p1.target(), p2.target())
+        ));
+        assertEquals(0, manager.activeSessionCount());
+        assertEquals(0, clock.pendingTaskCount());
+        assertFalse(manager.handlePlayerJoin(new FakePlayer(clock).target()));
+
+        // Reload with 0 valid songs leaves 0 active sessions cleanly.
+        PluginConfig emptyCfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, List.of());
+        PlaylistSnapshot emptySnap = new PlaylistSnapshot(
+                manager.nextReloadGeneration(), Instant.now(), emptyCfg, List.of(), List.of(), List.of()
+        );
+        assertTrue(manager.applyReloadSnapshot(emptySnap, List.of(p1.target(), p2.target())));
+        assertEquals(0, manager.activeSessionCount());
+        assertTrue(manager.playbackStatusSummary().contains("no valid songs"));
+    }
+
+    @Test
+    void handlesFastTempoAbove20TpsAndSilentSongsSafely() throws Exception {
+        // 40.00 TPS (2 NBS ticks per server tick): ticks 0 and 1 should not be dropped.
+        byte[] fastBytes = new NbsTestWriter()
+                .tempoHundredths(4000)
+                .songLength(3)
+                .addNote(0, 0, 0, 45)
+                .addNote(1, 0, 1, 47)
+                .addNote(2, 0, 7, 49)
+                .addNote(3, 0, 15, 50)
+                .toBytes();
+        // Silent 0-note song with length 4 at 10 TPS (10 server ticks)
+        byte[] silentBytes = new NbsTestWriter()
+                .tempoHundredths(1000)
+                .songLength(4)
+                .toBytes();
+
+        NbsSong fastSong = NbsParser.parse("fast.nbs", fastBytes);
+        NbsSong silentSong = NbsParser.parse("silent.nbs", silentBytes);
+
+        FakeClock clock = new FakeClock();
+        PlaybackManager manager = new PlaybackManager();
+        PluginConfig cfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, List.of("fast.nbs", "silent.nbs"));
+        manager.applyReloadSnapshot(snapshotOf(manager.nextReloadGeneration(), cfg, fastSong, silentSong), List.of());
+
+        FakePlayer player = new FakePlayer(clock);
+        manager.handlePlayerJoin(player.target());
+
+        // Fast song completes all 4 notes within 2 server ticks
+        clock.advanceTo(2L);
+        assertEquals(4, player.events.size());
+        assertEquals("silent.nbs", manager.sessionStatus(player.id).orElseThrow().songFileName());
+
+        // Silent song waits 10 server ticks (duration=5 NBS ticks at 10 TPS) then loops back to fast.nbs at tick 12
+        clock.advanceTo(11L);
+        assertEquals(4, player.events.size());
+        clock.advanceTo(12L);
+        assertTrue(player.events.size() >= 5);
+        assertEquals("fast.nbs", manager.sessionStatus(player.id).orElseThrow().songFileName());
+    }
+}

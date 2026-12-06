@@ -1,0 +1,35 @@
+# PikiNote Configuration
+# Lightweight per-player Minecraft NBS music playlist plugin for Paper 1.21.11.
+# Every player receives a completely independent playback session starting at track 1, tick 0.
+
+# Automatically start the playlist when a player joins the server.
+auto-play-on-join: true
+
+# Master playback volume multiplier (range: 0.0 to 2.0, default: 1.0).
+# Each NBS file's layer volumes and per-note velocities are preserved and multiplied by this value.
+volume: 1.0
+
+# Delay in Minecraft server ticks (20 ticks = 1 second) after joining before the first note plays.
+# Default: 10 ticks (0.5 seconds) so clients finish login transition cleanly. Set to 0 for no delay.
+join-delay-ticks: 10
+
+# Optional pause in Minecraft server ticks (20 ticks = 1 second) between consecutive songs.
+# Default: 0 (transitions directly after the song's final NBS tick, preserving exact song duration).
+song-gap-ticks: 0
+
+# Vanilla Minecraft sound slider category used for player-targeted playback.
+# Valid options: MASTER, MUSIC, RECORDS, WEATHER, BLOCKS, HOSTILE, NEUTRAL, PLAYERS, AMBIENT, VOICE, UI
+# RECORDS maps to the "Jukebox/Note Blocks" slider in vanilla Minecraft settings.
+sound-category: RECORDS
+
+# Transpose notes outside Minecraft's vanilla 2-octave range (NBS keys 33-57, F#3-F#5) by octaves
+# so they remain in key on vanilla clients without resource packs.
+# All three bundled Christmas arrangements use keys 34-56 and are unaffected.
+transpose-out-of-range-notes: true
+
+# Sequential playlist order (filenames located inside plugins/PikiNote/songs/).
+# Repeats indefinitely: track 1 -> track 2 -> track 3 -> track 1 -> ...
+playlist:
+  - jingle_bells_starlight.nbs
+  - We-Wish-You-A-Merry-Christmas.nbs
+  - Deck-The-Halls.nbs

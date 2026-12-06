@@ -1,0 +1,57 @@
+name: Build and Test PikiNote
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify Gradle wrapper permissions
+        run: chmod +x ./gradlew
+
+      - name: Build and run automated tests
+        run: ./gradlew clean check build --no-daemon --stacktrace
+        env:
+          GRADLE_OPTS: -Dorg.gradle.console=plain
+
+      - name: Verify packaged JAR contents and NBS checksums
+        run: |
+          set -euo pipefail
+          JAR="build/libs/PikiNote-1.0.0.jar"
+          test -f "$JAR"
+          ls -lh "$JAR"
+          sha256sum "$JAR"
+          jar tf "$JAR" | sort
+          mkdir -p /tmp/verify_jar
+          unzip -qo "$JAR" 'songs/*.nbs' -d /tmp/verify_jar
+          for f in jingle_bells_starlight.nbs We-Wish-You-A-Merry-Christmas.nbs Deck-The-Halls.nbs; do
+            cmp -s "$f" "/tmp/verify_jar/songs/$f"
+            echo "Verified identical: $f ($(sha256sum "$f" | awk '{print $1}'))"
+          done
+
+      - name: Upload compiled plugin JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: PikiNote-plugin-jar
+          path: build/libs/PikiNote-*.jar
+          if-no-files-found: error

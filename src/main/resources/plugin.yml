@@ -1,0 +1,19 @@
+name: PikiNote
+version: '${version}'
+main: dev.pikinote.PikiNotePlugin
+api-version: '1.21.11'
+description: Lightweight independent per-player Minecraft NBS Christmas music playlist plugin.
+authors:
+  - PikiNote
+
+commands:
+  pikinote:
+    description: Administrative command for PikiNote.
+    usage: /pikinote <reload|info>
+    permission: pikinote.admin
+    permission-message: You do not have permission to use this command.
+
+permissions:
+  pikinote.admin:
+    description: Allows reloading PikiNote and viewing playback status information.
+    default: op
