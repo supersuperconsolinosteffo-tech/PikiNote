@@ -1,5 +1,6 @@
 package dev.pikinote.playback;
 
+import dev.pikinote.nbs.PlayableNote;
 import dev.pikinote.paper.PaperConfigReader;
 import dev.pikinote.testutil.NbsTestWriter;
 import org.junit.jupiter.api.Test;
@@ -9,52 +10,114 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class PlaylistLoaderAndConfigTest {
-
-    private static Path repoRoot() {
-        String configured = System.getProperty("pikinote.repoRoot");
-        return configured != null ? Path.of(configured) : Path.of("").toAbsolutePath();
-    }
 
     private static InputStream openBundled(String resourcePath) {
         return PlaylistLoaderAndConfigTest.class.getClassLoader().getResourceAsStream(resourcePath);
     }
 
     @Test
-    void installsDefaultSongsOnFirstRunAndNeverOverwritesExistingFiles(@TempDir Path tempDir) throws Exception {
+    void createsEmptySongsDirectoryOnFirstRunAndLoadsManuallyPlacedSongs(@TempDir Path tempDir) throws Exception {
         Path songsDir = tempDir.resolve("songs");
         assertTrue(Files.notExists(songsDir));
 
-        PlaylistSnapshot first = PlaylistLoader.load(1L, PluginConfig.defaults(), songsDir, PlaylistLoaderAndConfigTest::openBundled);
-        assertEquals(3, first.installedDefaults().size());
-        assertEquals(3, first.loadedCount());
-        assertEquals(0, first.failedCount());
-        assertEquals(PluginConfig.DEFAULT_PLAYLIST, first.loadedSongs().stream().map(s -> s.fileName()).toList());
-
-        // Verify byte-for-byte identity with root files
-        for (String name : PluginConfig.DEFAULT_PLAYLIST) {
-            assertArrayEquals(
-                    Files.readAllBytes(repoRoot().resolve(name)),
-                    Files.readAllBytes(songsDir.resolve(name))
-            );
+        // First startup creates plugins/PikiNote/songs/ and leaves it completely empty.
+        PlaylistSnapshot first = PlaylistLoader.load(1L, PluginConfig.defaults(), songsDir);
+        assertTrue(Files.isDirectory(songsDir));
+        try (Stream<Path> entries = Files.list(songsDir)) {
+            assertEquals(0L, entries.count(), "songs/ directory must remain empty on first run");
+        }
+        assertTrue(first.installedDefaults().isEmpty());
+        assertEquals(0, first.loadedCount());
+        assertEquals(3, first.failedCount());
+        for (TrackLoadResult result : first.results()) {
+            assertFalse(result.loaded());
+            assertTrue(result.errorMessage().contains("File not found"));
         }
 
-        // Customize one song and delete another; reload must NOT overwrite or re-install since directory is non-empty.
-        byte[] customSong = new NbsTestWriter().name("Admin Custom Jingle").addNote(0, 0, 7, 45).toBytes();
-        Files.write(songsDir.resolve("jingle_bells_starlight.nbs"), customSong);
-        Files.delete(songsDir.resolve("Deck-The-Halls.nbs"));
+        // PlaybackManager handles an empty loaded playlist gracefully without crashing.
+        PlaybackManager manager = new PlaybackManager();
+        long gen1 = manager.nextReloadGeneration();
+        PlaylistSnapshot snap1 = PlaylistLoader.load(gen1, PluginConfig.defaults(), songsDir);
+        assertTrue(manager.applyReloadSnapshot(snap1, List.of()));
+        assertEquals(0, manager.activeSessionCount());
+        try (Stream<Path> entries = Files.list(songsDir)) {
+            assertEquals(0L, entries.count(), "subsequent load must not copy or restore any bundled songs");
+        }
 
-        PlaylistSnapshot second = PlaylistLoader.load(2L, PluginConfig.defaults(), songsDir, PlaylistLoaderAndConfigTest::openBundled);
-        assertTrue(second.installedDefaults().isEmpty());
-        assertEquals(2, second.loadedCount());
-        assertEquals(1, second.failedCount());
-        assertEquals("Admin Custom Jingle", second.loadedSongs().get(0).displayName());
-        assertFalse(second.results().get(2).loaded());
-        assertTrue(second.results().get(2).errorMessage().contains("File not found"));
+        // Manually placing .nbs files in songs/ works with the existing playlist and playback system.
+        byte[] trackA = new NbsTestWriter().name("Summer Track A").addNote(0, 0, 7, 45).toBytes();
+        byte[] trackB = new NbsTestWriter().name("Summer Track B").addNote(0, 0, 15, 50).toBytes();
+        Files.write(songsDir.resolve("track_a.nbs"), trackA);
+        Files.write(songsDir.resolve("track_b.nbs"), trackB);
+
+        PluginConfig customCfg = new PluginConfig(
+                true, 1.0f, 0L, 0L, "RECORDS", true,
+                List.of("track_a.nbs", "track_b.nbs")
+        );
+        long gen2 = manager.nextReloadGeneration();
+        PlaylistSnapshot loaded = PlaylistLoader.load(gen2, customCfg, songsDir);
+        assertTrue(loaded.installedDefaults().isEmpty());
+        assertEquals(2, loaded.loadedCount());
+        assertEquals(0, loaded.failedCount());
+        assertEquals("Summer Track A", loaded.loadedSongs().get(0).displayName());
+        assertEquals("Summer Track B", loaded.loadedSongs().get(1).displayName());
+        assertArrayEquals(trackA, Files.readAllBytes(songsDir.resolve("track_a.nbs")));
+
+        // Verify a player joining plays the manually placed song cleanly.
+        assertTrue(manager.applyReloadSnapshot(loaded, List.of()));
+        UUID playerId = UUID.randomUUID();
+        List<PlayableNote> played = new ArrayList<>();
+        List<Runnable> pendingTasks = new ArrayList<>();
+        PlayerTarget target = new PlayerTarget(
+                playerId,
+                new SoundSink() {
+                    @Override
+                    public UUID playerId() {
+                        return playerId;
+                    }
+
+                    @Override
+                    public boolean isOnline() {
+                        return true;
+                    }
+
+                    @Override
+                    public void playNote(PlayableNote note, float masterVolume) {
+                        played.add(note);
+                    }
+                },
+                (delayTicks, task, onRetired) -> {
+                    pendingTasks.add(task);
+                    return new ScheduledHandle() {
+                        private boolean cancelled;
+
+                        @Override
+                        public void cancel() {
+                            cancelled = true;
+                        }
+
+                        @Override
+                        public boolean isCancelled() {
+                            return cancelled;
+                        }
+                    };
+                }
+        );
+
+        assertTrue(manager.handlePlayerJoin(target));
+        assertEquals(1, manager.activeSessionCount());
+        assertFalse(pendingTasks.isEmpty());
+        pendingTasks.get(0).run();
+        assertEquals(1, played.size());
+        manager.stopAll();
     }
 
     @Test
@@ -97,7 +160,7 @@ class PlaylistLoaderAndConfigTest {
                 )
         );
 
-        PlaylistSnapshot snap = PlaylistLoader.load(1L, cfg, songsDir, null);
+        PlaylistSnapshot snap = PlaylistLoader.load(1L, cfg, songsDir);
         assertEquals(3, snap.loadedCount()); // good, mixed, good
         assertEquals(7, snap.failedCount());
         assertEquals(10, snap.results().size());

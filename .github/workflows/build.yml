@@ -58,12 +58,20 @@ jobs:
           JAR_SHA=$(sha256sum "$JAR" | awk '{print $1}')
           JAR_ENTRIES=$(jar tf "$JAR" | wc -l)
 
-          mkdir -p /tmp/verify_jar
-          unzip -qo "$JAR" 'songs/*.nbs' -d /tmp/verify_jar
+          NBS_ENTRIES=$(jar tf "$JAR" | grep -iE '\.nbs$|^songs/' || true)
+          if [ -n "$NBS_ENTRIES" ]; then
+            echo "::error title=Bundled Songs Found::Unexpected .nbs or songs/ entries in $JAR: $NBS_ENTRIES"
+            exit 1
+          fi
           for f in jingle_bells_starlight.nbs We-Wish-You-A-Merry-Christmas.nbs Deck-The-Halls.nbs; do
-            cmp -s "$f" "/tmp/verify_jar/songs/$f"
-            echo "Verified identical: $f ($(sha256sum "$f" | awk '{print $1}'))"
+            if jar tf "$JAR" | grep -Fq "$f"; then
+              echo "::error title=Bundled Song Found::Found prohibited file $f inside $JAR"
+              exit 1
+            fi
           done
+          jar tf "$JAR" | grep -Fxq "plugin.yml"
+          jar tf "$JAR" | grep -Fxq "config.yml"
+          echo "::notice title=JAR Song Check::Verified 0 .nbs entries and 0 songs/ entries in $JAR (plugin.yml and config.yml present)"
 
           python3 - "$JAR" "$JAR_SIZE" "$JAR_SHA" "$JAR_ENTRIES" <<'PY'
           import glob, os, sys, xml.etree.ElementTree as ET

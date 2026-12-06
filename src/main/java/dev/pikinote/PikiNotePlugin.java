@@ -111,8 +111,7 @@ public final class PikiNotePlugin extends JavaPlugin {
             PlaylistSnapshot snapshot = PlaylistLoader.load(
                     generation,
                     config,
-                    songsDir,
-                    this::openBundledResource
+                    songsDir
             );
             long durationMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
@@ -181,11 +180,6 @@ public final class PikiNotePlugin extends JavaPlugin {
     }
 
     private void logSnapshotSummary(PlaylistSnapshot snapshot, long durationMillis, int activeSessions) {
-        if (!snapshot.installedDefaults().isEmpty()) {
-            getLogger().info("Installed default NBS arrangement(s) into plugins/PikiNote/songs/: "
-                    + String.join(", ", snapshot.installedDefaults()));
-        }
-
         getLogger().info(String.format(
                 Locale.ROOT,
                 "Loaded %d/%d playlist track(s) in %d ms (%d failed). Active player sessions: %d.",

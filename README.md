@@ -9,9 +9,11 @@ A lightweight, standalone **Paper 1.21.11** plugin that reads Note Block Studio 
 
 ---
 
-## Bundled Playlist
+## Playlist Assets
 
-The three approved arrangements from the repository root are preserved verbatim and packaged inside the plugin JAR under `songs/`:
+No `.nbs` files are bundled inside the plugin JAR or extracted automatically on startup, so PikiNote can be used year-round with any playlist. Copy your desired `.nbs` files manually into `plugins/PikiNote/songs/` and list them in `plugins/PikiNote/config.yml`.
+
+The three pre-existing arrangements remain untouched in the repository root for reference:
 
 | # | File | Title | Format | Tempo | Time Sig | Notes | Duration |
 |---|------|-------|--------|-------|----------|-------|----------|
@@ -25,7 +27,7 @@ Each player loops indefinitely through:
 Jingle Bells - Starlight → We Wish You a Merry Christmas → Deck the Halls → repeat
 ```
 
-The original `.nbs` files in the repository root are untouched and byte-for-byte identical to the packaged assets:
+The original `.nbs` files in the repository root remain untouched:
 
 | File | SHA-256 |
 |------|---------|
@@ -49,19 +51,16 @@ The original `.nbs` files in the repository root are untouched and byte-for-byte
 2. Copy `PikiNote-1.0.0.jar` into your Paper 1.21.11 server's `plugins/` folder.
 3. Start (or restart) the server.
 
-On first startup, PikiNote automatically creates its folder structure and extracts the default configuration and all three approved `.nbs` songs — no manual folder creation is required:
+On first startup, PikiNote automatically creates `plugins/PikiNote/config.yml` and an empty `plugins/PikiNote/songs/` directory — no manual folder creation is required, and no song files are copied automatically:
 
 ```text
 plugins/
 └── PikiNote/
     ├── config.yml
-    └── songs/
-        ├── jingle_bells_starlight.nbs
-        ├── We-Wish-You-A-Merry-Christmas.nbs
-        └── Deck-The-Halls.nbs
+    └── songs/          # Created empty — place your .nbs files here
 ```
 
-> **Safe upgrades & customization:** Default songs are only copied automatically when `plugins/PikiNote/songs/` does not exist yet or is completely empty. Existing customized files are never overwritten, and songs removed by an administrator are not forcefully recreated.
+Place your `.nbs` files in `plugins/PikiNote/songs/`, update `playlist` in `plugins/PikiNote/config.yml` if needed, and run `/pikinote reload`. Missing tracks referenced in `config.yml` are reported cleanly without crashing.
 
 ---
 
@@ -184,11 +183,11 @@ Run automated tests only:
 
 The JUnit 5 test suite under `src/test/java/dev/pikinote/` covers:
 
-- `NbsParserTest` — parsing all three real repo `.nbs` files, SHA-256 preservation, bundled resource byte identity, Classic v0 and OpenNBS v1–v6 compatibility, layer lock/solo/muted filtering, and malformed/truncated/unsupported files.
+- `NbsParserTest` — parsing all three real repo `.nbs` files, SHA-256 preservation, confirming no `.nbs` files are bundled in plugin resources, Classic v0 and OpenNBS v1–v6 compatibility, layer lock/solo/muted filtering, and malformed/truncated/unsupported files.
 - `InstrumentAndPitchTest` — all 16 vanilla NBS instrument mappings, reflection check against Paper 1.21.11 `org.bukkit.Sound` constants, sound category fallback, vanilla 2-octave pitch conversion, fine pitch cents, out-of-range octave transposition vs clamping, volume gain, and stereo panning yaw projection.
 - `TickScheduleTest` — exact tick calculations for integer tempos, zero-drift fractional tempos (e.g. 12.25 TPS), fast tempos (> 20 TPS), approved song end ticks, and empty-song safety floor.
 - `PlaybackEngineTest` — full sequential playback and indefinite looping across all three real arrangements, tick-0 start with join delay, simultaneous notes in a single wake-up, skipping empty ticks, optional song gaps, 3 independent concurrent players on different songs/positions without cross-player interference, disconnect/retire/duplicate-join/shutdown cleanup, reload without duplicate sessions, and stale reload generation rejection.
-- `PlaylistLoaderAndConfigTest` — automatic first-run directory/song installation, non-overwriting of customized files, missing/corrupt/wrong-extension/path-traversal error handling, warnings on custom instruments, duplicate-entry parse caching, and YAML config validation/clamping.
+- `PlaylistLoaderAndConfigTest` — automatic creation of an empty `songs/` directory on first run without extracting any songs, graceful reporting of missing tracks, loading/playing manually placed `.nbs` files, missing/corrupt/wrong-extension/path-traversal error handling, warnings on custom instruments, duplicate-entry parse caching, and YAML config validation/clamping.
 - `PikiNoteCommandTest` — `pikinote.admin` permission enforcement, strict `reload`/`info` subcommand surface and tab completion, `/pikinote info` output fields, and `/pikinote reload` success/warning/failure reporting.
 - `PluginMetadataTest` — processed `plugin.yml` name, expanded version, main class, `api-version: 1.21.11`, zero external dependencies, single `/pikinote` command, and `pikinote.admin` default `op`.
 - `PaperSoundSinkTest` — early-exit guards skipping packet emission for offline players or zero effective volume.

@@ -5,7 +5,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -41,17 +40,16 @@ class NbsParserTest {
         assertEquals("7283355c000d749f778cd6ec29dd6a275b8012e3a0b72fd64bcc3f1618d4bf8b", sha256(wishBytes));
         assertEquals("e2f46d60747b69549f296261fa0e995fb1cd56f4e5bd169ccdfaf55d8d5f98e6", sha256(deckBytes));
 
-        // Verify bundled resources packaged by Gradle match root assets byte-for-byte.
+        // Verify none of the three .nbs files are bundled inside plugin resources.
         for (String name : List.of(
                 "jingle_bells_starlight.nbs",
                 "We-Wish-You-A-Merry-Christmas.nbs",
                 "Deck-The-Halls.nbs"
         )) {
-            byte[] rootFile = Files.readAllBytes(root.resolve(name));
-            try (InputStream bundled = getClass().getClassLoader().getResourceAsStream("songs/" + name)) {
-                assertNotNull(bundled, "Bundled resource songs/" + name + " must exist");
-                assertArrayEquals(rootFile, bundled.readAllBytes(), "Bundled " + name + " must match root verbatim");
-            }
+            assertNull(getClass().getClassLoader().getResourceAsStream("songs/" + name),
+                    "Plugin resources must not bundle songs/" + name);
+            assertNull(getClass().getClassLoader().getResourceAsStream(name),
+                    "Plugin resources must not bundle " + name);
         }
 
         NbsSong jingle = NbsParser.parse(root.resolve("jingle_bells_starlight.nbs"));

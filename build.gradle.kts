@@ -51,16 +51,6 @@ tasks.processResources {
     filesMatching("plugin.yml") {
         expand("version" to project.version.toString())
     }
-
-    // Package the approved, unmodified root NBS arrangements verbatim under songs/
-    from(rootProject.layout.projectDirectory) {
-        include(
-            "jingle_bells_starlight.nbs",
-            "We-Wish-You-A-Merry-Christmas.nbs",
-            "Deck-The-Halls.nbs"
-        )
-        into("songs")
-    }
 }
 
 tasks.jar {
