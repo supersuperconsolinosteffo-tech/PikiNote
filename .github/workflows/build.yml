@@ -30,7 +30,22 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Build and run automated tests
-        run: ./gradlew clean check build --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          if ! ./gradlew clean check build --no-daemon --stacktrace 2>&1 | tee /tmp/gradle.log; then
+            python3 - <<'PY'
+          with open("/tmp/gradle.log", encoding="utf-8", errors="replace") as f:
+              lines = f.read().splitlines()
+          interesting = [l for l in lines if any(k in l for k in ("error:", "warning:", "FAILED", "Assertion", "Exception", "FAILURE:", "* What went wrong:"))]
+          if not interesting:
+              interesting = lines[-20:]
+          for chunk_idx in range(0, min(len(interesting), 24), 4):
+              msg = " | ".join(interesting[chunk_idx:chunk_idx+4]).replace("%", "%25").replace("\r", "").replace("\n", " ")
+              print(f"::error title=Gradle Failure::{msg[:900]}")
+          PY
+            exit 1
+          fi
+        shell: bash
         env:
           GRADLE_OPTS: -Dorg.gradle.console=plain
 
