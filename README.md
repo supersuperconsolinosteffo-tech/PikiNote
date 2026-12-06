@@ -113,7 +113,7 @@ playlist: []
 | `song-gap-ticks` | integer (`>= 0`) | `0` | Optional silent pause in server ticks between consecutive songs. `0` preserves exact NBS song duration without extra gap. |
 | `sound-category` | string | `RECORDS` | Minecraft sound slider category (`RECORDS` = Jukebox/Note Blocks). Unrecognized names fall back to `RECORDS` with a console warning. |
 | `transpose-out-of-range-notes` | boolean | `true` | Octave-folds keys outside vanilla `33..57` (`F#3`–`F#5`) into `[0.5, 2.0]` pitch range to preserve pitch class instead of clamping. |
-| `playlist` | list of strings | `[]` (empty) | Ordered `.nbs` filenames inside `plugins/PikiNote/songs/`. Supports arbitrary filenames (with exact match preferred and unambiguous case-insensitive fallback on case-sensitive filesystems). Path traversal (`..` segments, absolute paths, escaping symlinks) is rejected. |
+| `playlist` | list of strings | `[]` (auto-discover) | Leave `[]` to automatically load all valid `.nbs` files in `plugins/PikiNote/songs/` in alphabetical order. Otherwise specify ordered `.nbs` filenames to play strictly in that order (if zero configured entries exist on disk while `.nbs` files exist in `songs/`, PikiNote falls back to auto-loading `songs/` with a warning). Path traversal (`..` segments, absolute paths, escaping symlinks) is rejected. |
 
 ---
 

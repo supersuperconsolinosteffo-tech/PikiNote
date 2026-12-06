@@ -173,10 +173,17 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
                 .append(Component.text(loaded + "/" + totalEntries + " track(s) loaded", summaryColor))
                 .append(failed > 0
                         ? Component.text(" (" + failed + " failed)", NamedTextColor.RED)
+                        : Component.empty())
+                .append(snapshot.autoDiscovered()
+                        ? Component.text(" (auto-discovered from songs/)", NamedTextColor.AQUA)
                         : Component.empty()));
 
         for (String issue : snapshot.configIssues()) {
             sender.sendMessage(Component.text("  [CONFIG] " + issue, NamedTextColor.RED));
+        }
+
+        if (!snapshot.autoDiscoveryNotice().isEmpty()) {
+            sender.sendMessage(Component.text("  [WARN] " + snapshot.autoDiscoveryNotice(), NamedTextColor.YELLOW));
         }
 
         if (!snapshot.installedDefaults().isEmpty()) {
@@ -185,14 +192,19 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
         }
 
         if (snapshot.results().isEmpty()) {
-            sender.sendMessage(Component.text("  Playlist is empty in config.yml.", NamedTextColor.YELLOW));
             if (!snapshot.availableSongs().isEmpty()) {
+                sender.sendMessage(Component.text("  Playlist is empty in config.yml.", NamedTextColor.YELLOW));
                 sender.sendMessage(Component.text(
                         "  Found " + snapshot.availableSongs().size()
                                 + " .nbs file(s) in plugins/PikiNote/songs/: "
                                 + formatSongList(snapshot.availableSongs())
-                                + " — list them under 'playlist:' in config.yml and run /pikinote reload.",
+                                + " — fix config.yml (or set 'playlist: []') and run /pikinote reload.",
                         NamedTextColor.AQUA
+                ));
+            } else {
+                sender.sendMessage(Component.text(
+                        "  No .nbs files found in plugins/PikiNote/songs/. Upload .nbs files and run /pikinote reload.",
+                        NamedTextColor.YELLOW
                 ));
             }
         } else {
@@ -222,7 +234,7 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
                     ));
                 }
             }
-            if (failed > 0 && !snapshot.availableSongs().isEmpty()) {
+            if (failed > 0 && !snapshot.autoDiscovered() && !snapshot.availableSongs().isEmpty()) {
                 sender.sendMessage(Component.text(
                         "  Available .nbs file(s) in plugins/PikiNote/songs/: "
                                 + formatSongList(snapshot.availableSongs()),
@@ -275,7 +287,8 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
         PlaylistSnapshot snapshot = optionalSnapshot.get();
         PluginConfig cfg = snapshot.config();
         String songsSummary = snapshot.loadedCount() + " loaded"
-                + (snapshot.failedCount() > 0 ? " (" + snapshot.failedCount() + " failed)" : "");
+                + (snapshot.failedCount() > 0 ? " (" + snapshot.failedCount() + " failed)" : "")
+                + (snapshot.autoDiscovered() ? " [auto-discovered from songs/]" : "");
         sender.sendMessage(labelValue(
                 "Loaded Songs",
                 songsSummary,
@@ -314,6 +327,10 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
                 );
                 sender.sendMessage(Component.text(line, NamedTextColor.WHITE));
             }
+        }
+
+        if (!snapshot.autoDiscoveryNotice().isEmpty()) {
+            sender.sendMessage(Component.text("Notice: " + snapshot.autoDiscoveryNotice(), NamedTextColor.YELLOW));
         }
 
         if (!snapshot.configIssues().isEmpty()) {

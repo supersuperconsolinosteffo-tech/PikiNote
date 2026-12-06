@@ -58,14 +58,37 @@ public final class PlaylistLoader {
     /**
      * Loads and validates every entry in {@link PluginConfig#playlist()} from {@code songsDir},
      * preserving any configuration diagnostics supplied by the caller.
-     * Missing, unreadable, unsafe, or malformed entries produce failed {@link TrackLoadResult} items
-     * without preventing valid tracks from loading.
      */
     public static PlaylistSnapshot load(
             long generation,
             PluginConfig config,
             Path songsDir,
             List<String> configIssues
+    ) {
+        return load(generation, config, songsDir, configIssues, true);
+    }
+
+    /**
+     * Loads and validates every entry in {@link PluginConfig#playlist()} from {@code songsDir},
+     * preserving any configuration diagnostics supplied by the caller.
+     * <p>
+     * When {@code allowAutoDiscover} is {@code true}, PikiNote automatically loads all valid {@code .nbs}
+     * files present in {@code songsDir} (in deterministic alphabetical order) if:
+     * <ul>
+     *   <li>{@code playlist} in {@code config.yml} is empty ({@code []}), OR</li>
+     *   <li>none of the configured playlist entries exist on disk (e.g., an outdated {@code config.yml}
+     *       after replacing every file in {@code songs/}), in which case an actionable warning notice is
+     *       attached to the snapshot.</li>
+     * </ul>
+     * When at least one configured entry exists on disk (or failed for a reason other than missing file),
+     * strictly the configured playlist order is used without mixing in unconfigured files.
+     */
+    public static PlaylistSnapshot load(
+            long generation,
+            PluginConfig config,
+            Path songsDir,
+            List<String> configIssues,
+            boolean allowAutoDiscover
     ) {
         Objects.requireNonNull(config, "config");
         Objects.requireNonNull(songsDir, "songsDir");
@@ -92,8 +115,29 @@ public final class PlaylistLoader {
             realRoot = normalizedRoot;
         }
 
+        if (config.playlist().isEmpty()) {
+            List<String> discovered = discoverAvailableNbsFiles(realRoot);
+            if (allowAutoDiscover && !discovered.isEmpty()) {
+                return loadDiscoveredPlaylist(generation, config, realRoot, safeIssues, discovered, "");
+            }
+            return new PlaylistSnapshot(
+                    generation,
+                    Instant.now(),
+                    config,
+                    List.of(),
+                    List.of(),
+                    List.of(),
+                    safeIssues,
+                    discovered,
+                    false,
+                    ""
+            );
+        }
+
         List<NbsSong> loadedSongs = new ArrayList<>();
         List<TrackLoadResult> results = new ArrayList<>();
+        List<String> missingNames = new ArrayList<>();
+        boolean allEntriesNotFound = true;
         // Strictly scoped to this single load() invocation to avoid re-parsing duplicate playlist entries;
         // discarded immediately on return so /pikinote reload never retains stale song bytes or objects.
         Map<Path, ParseOutcome> parsedInThisLoad = new HashMap<>();
@@ -101,16 +145,19 @@ public final class PlaylistLoader {
         for (String rawEntry : config.playlist()) {
             String fileName = (rawEntry == null) ? "" : rawEntry.trim();
             if (fileName.isEmpty()) {
+                allEntriesNotFound = false;
                 results.add(TrackLoadResult.failure("<blank>", "Playlist entry is blank"));
                 continue;
             }
 
             List<String> segments = parseSafeRelativeSegments(fileName);
             if (segments == null) {
+                allEntriesNotFound = false;
                 results.add(TrackLoadResult.failure(fileName, "Invalid song filename (path traversal is not allowed)"));
                 continue;
             }
             if (segments.isEmpty()) {
+                allEntriesNotFound = false;
                 results.add(TrackLoadResult.failure(fileName, "Resolved path escapes plugins/PikiNote/songs/"));
                 continue;
             }
@@ -118,18 +165,24 @@ public final class PlaylistLoader {
             Resolution resolution = resolveWithinRoot(normalizedRoot, realRoot, segments);
             if (!resolution.found()) {
                 String error = resolution.errorMessage();
-                if (resolution.notFound() && segments.size() >= 2 && segments.get(0).equalsIgnoreCase("songs")) {
-                    Resolution withoutPrefix = resolveWithinRoot(normalizedRoot, realRoot, segments.subList(1, segments.size()));
-                    if (withoutPrefix.found()) {
-                        error = "File not found in plugins/PikiNote/songs/ "
-                                + "(hint: remove the leading 'songs/' prefix in config.yml — "
-                                + "paths are already relative to plugins/PikiNote/songs/)";
+                if (resolution.notFound()) {
+                    missingNames.add(fileName);
+                    if (segments.size() >= 2 && segments.get(0).equalsIgnoreCase("songs")) {
+                        Resolution withoutPrefix = resolveWithinRoot(normalizedRoot, realRoot, segments.subList(1, segments.size()));
+                        if (withoutPrefix.found()) {
+                            error = "File not found in plugins/PikiNote/songs/ "
+                                    + "(hint: remove the leading 'songs/' prefix in config.yml — "
+                                    + "paths are already relative to plugins/PikiNote/songs/)";
+                        }
                     }
+                } else {
+                    allEntriesNotFound = false;
                 }
                 results.add(TrackLoadResult.failure(fileName, error));
                 continue;
             }
 
+            allEntriesNotFound = false;
             Path realTarget = resolution.realPath();
             String relativeActual = resolution.relativeActual();
             if (!Files.isRegularFile(realTarget)) {
@@ -160,7 +213,15 @@ public final class PlaylistLoader {
             }
         }
 
-        List<String> availableSongs = (results.isEmpty() || loadedSongs.size() < results.size())
+        if (allowAutoDiscover && allEntriesNotFound && !missingNames.isEmpty()) {
+            List<String> discovered = discoverAvailableNbsFiles(realRoot);
+            if (!discovered.isEmpty()) {
+                String notice = buildStaleConfigNotice(missingNames, discovered.size());
+                return loadDiscoveredPlaylist(generation, config, realRoot, safeIssues, discovered, notice);
+            }
+        }
+
+        List<String> availableSongs = (loadedSongs.size() < results.size())
                 ? discoverAvailableNbsFiles(realRoot)
                 : List.of();
 
@@ -172,8 +233,68 @@ public final class PlaylistLoader {
                 results,
                 List.of(),
                 safeIssues,
-                availableSongs
+                availableSongs,
+                false,
+                ""
         );
+    }
+
+    private static PlaylistSnapshot loadDiscoveredPlaylist(
+            long generation,
+            PluginConfig config,
+            Path realRoot,
+            List<String> safeIssues,
+            List<String> discoveredFiles,
+            String notice
+    ) {
+        List<NbsSong> loadedSongs = new ArrayList<>();
+        List<TrackLoadResult> results = new ArrayList<>();
+
+        for (String relativePath : discoveredFiles) {
+            Path candidate = realRoot.resolve(relativePath);
+            Path realTarget;
+            try {
+                realTarget = candidate.toRealPath();
+            } catch (IOException ex) {
+                results.add(TrackLoadResult.failure(relativePath, "I/O error resolving file: " + ex.getMessage()));
+                continue;
+            }
+            if (!realTarget.startsWith(realRoot) || realTarget.equals(realRoot)) {
+                results.add(TrackLoadResult.failure(relativePath, "Resolved path escapes plugins/PikiNote/songs/"));
+                continue;
+            }
+            ParseOutcome outcome = parseSingleFile(realTarget, relativePath, config.transposeOutOfRangeNotes());
+            if (outcome.song() != null) {
+                results.add(TrackLoadResult.success(relativePath, outcome.song(), outcome.warnings()));
+                loadedSongs.add(outcome.song());
+            } else {
+                results.add(TrackLoadResult.failure(relativePath, outcome.errorMessage()));
+            }
+        }
+
+        return new PlaylistSnapshot(
+                generation,
+                Instant.now(),
+                config,
+                loadedSongs,
+                results,
+                List.of(),
+                safeIssues,
+                discoveredFiles,
+                true,
+                notice
+        );
+    }
+
+    private static String buildStaleConfigNotice(List<String> missingNames, int discoveredCount) {
+        final int maxListed = 5;
+        String listed = (missingNames.size() <= maxListed)
+                ? String.join(", ", missingNames)
+                : String.join(", ", missingNames.subList(0, maxListed)) + " (+" + (missingNames.size() - maxListed) + " more)";
+        return "None of the " + missingNames.size() + " configured playlist entry/entries in config.yml were found ("
+                + listed + "); auto-loaded " + discoveredCount
+                + " .nbs file(s) from plugins/PikiNote/songs/. "
+                + "Set 'playlist: []' for automatic folder loading or update 'playlist:' in config.yml to set a custom order.";
     }
 
     /**

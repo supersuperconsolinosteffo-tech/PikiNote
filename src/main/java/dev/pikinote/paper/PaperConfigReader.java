@@ -25,13 +25,19 @@ import java.util.logging.Logger;
 public final class PaperConfigReader {
 
     /**
-     * Outcome of reading {@code config.yml}, pairing the validated config with any non-fatal
+     * Outcome of reading {@code config.yml}, pairing the validated config with any
      * parse/schema diagnostics so {@code /pikinote reload} and {@code /pikinote info} can surface them.
+     * {@code fatalError} is {@code true} only when the file could not be read/parsed or {@code playlist}
+     * had an invalid non-list type.
      */
-    public record ReadResult(PluginConfig config, List<String> issues) {
+    public record ReadResult(PluginConfig config, List<String> issues, boolean fatalError) {
         public ReadResult {
             Objects.requireNonNull(config, "config");
             issues = List.copyOf(Objects.requireNonNull(issues, "issues"));
+        }
+
+        public ReadResult(PluginConfig config, List<String> issues) {
+            this(config, issues, false);
         }
     }
 
@@ -68,18 +74,18 @@ public final class PaperConfigReader {
             String msg = "config.yml is not valid UTF-8 (" + ex.getMessage()
                     + "); save config.yml with UTF-8 encoding and run /pikinote reload.";
             severe(logger, issues, msg);
-            return new ReadResult(PluginConfig.defaults(), issues);
+            return new ReadResult(PluginConfig.defaults(), issues, true);
         } catch (InvalidConfigurationException ex) {
             String detail = summarizeYamlError(ex.getMessage());
             String msg = "Failed to parse config.yml YAML (" + detail
                     + "); check indentation (spaces, not tabs) and quote filenames containing special characters.";
             severe(logger, issues, msg);
-            return new ReadResult(PluginConfig.defaults(), issues);
+            return new ReadResult(PluginConfig.defaults(), issues, true);
         } catch (IOException ex) {
             String msg = "Failed to read config.yml (" + ex.getMessage()
                     + "); using built-in defaults (empty playlist).";
             severe(logger, issues, msg);
-            return new ReadResult(PluginConfig.defaults(), issues);
+            return new ReadResult(PluginConfig.defaults(), issues, true);
         }
 
         return fromYamlWithDiagnostics(yaml, logger, issues);
@@ -135,6 +141,7 @@ public final class PaperConfigReader {
                 PluginConfig.DEFAULT_TRANSPOSE_OUT_OF_RANGE
         );
 
+        boolean fatalPlaylistError = false;
         List<String> playlist;
         if (yaml.isList("playlist")) {
             List<?> rawList = yaml.getList("playlist");
@@ -156,6 +163,7 @@ public final class PaperConfigReader {
             warn(logger, issues, "Configured 'playlist' in config.yml is not a YAML list; "
                     + "use '- filename.nbs' entries under 'playlist:'. Treating playlist as empty.");
             playlist = List.of();
+            fatalPlaylistError = true;
         } else {
             playlist = PluginConfig.DEFAULT_PLAYLIST;
         }
@@ -169,7 +177,7 @@ public final class PaperConfigReader {
                 transposeOutOfRange,
                 playlist
         );
-        return new ReadResult(config, issues);
+        return new ReadResult(config, issues, fatalPlaylistError);
     }
 
     private static String summarizeYamlError(String raw) {

@@ -273,7 +273,7 @@ class PikiNoteCommandTest {
     }
 
     @Test
-    void surfacesConfigIssuesAndAvailableSongsHintInReloadAndInfo() {
+    void surfacesConfigIssuesAndAvailableSongsHintInReloadAndInfo() throws Exception {
         PlaybackManager manager = new PlaybackManager();
         PlaylistSnapshot diagnosticSnapshot = new PlaylistSnapshot(
                 manager.nextReloadGeneration(),
@@ -305,8 +305,43 @@ class PikiNoteCommandTest {
         messages.clear();
         cmd.onCommand(admin, DUMMY_COMMAND, "pikinote", new String[] {"info"});
         String infoOut = String.join("\n", messages);
-        assertTrue(infoOut.contains("Config Issues"));
+        assertEquals("Config Issues", infoOut.contains("Config Issues") ? "Config Issues" : infoOut);
         assertTrue(infoOut.contains("Failed to parse config.yml YAML"));
         assertTrue(infoOut.contains("custom_a.nbs, custom_b.nbs"));
+
+        // Auto-discovery label and stale-config notice appear clearly in both reload and info
+        NbsSong discoveredSong = NbsParser.parse("new_track (1).nbs", new NbsTestWriter().name("New Track").addNote(0, 0, 7, 45).toBytes());
+        PlaylistSnapshot autoSnap = new PlaylistSnapshot(
+                manager.nextReloadGeneration(),
+                Instant.now(),
+                PluginConfig.defaults(),
+                List.of(discoveredSong),
+                List.of(TrackLoadResult.success("new_track (1).nbs", discoveredSong, List.of())),
+                List.of(),
+                List.of(),
+                List.of("new_track (1).nbs"),
+                true,
+                "None of the 3 configured playlist entry/entries in config.yml were found; auto-loaded 1 .nbs file(s)."
+        );
+        manager.applyReloadSnapshot(autoSnap, List.of());
+        PikiNoteCommand autoCmd = new PikiNoteCommand(
+                manager,
+                new PikiNoteCommand.EnvironmentInfo("1.0.0", "1.21.11", "Paper", "1.21.11", "21.0.8"),
+                () -> 1,
+                cb -> cb.accept(new PikiNoteCommand.ReloadReport(true, autoSnap, 2L, 1))
+        );
+
+        messages.clear();
+        autoCmd.onCommand(admin, DUMMY_COMMAND, "pikinote", new String[] {"reload"});
+        String autoReloadOut = String.join("\n", messages);
+        assertTrue(autoReloadOut.contains("auto-discovered from songs/"));
+        assertTrue(autoReloadOut.contains("[WARN] None of the 3 configured playlist"));
+        assertTrue(autoReloadOut.contains("[OK] new_track (1).nbs"));
+
+        messages.clear();
+        autoCmd.onCommand(admin, DUMMY_COMMAND, "pikinote", new String[] {"info"});
+        String autoInfoOut = String.join("\n", messages);
+        assertTrue(autoInfoOut.contains("auto-discovered from songs/"));
+        assertTrue(autoInfoOut.contains("Notice: None of the 3 configured playlist"));
     }
 }

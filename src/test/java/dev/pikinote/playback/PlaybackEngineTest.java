@@ -900,4 +900,75 @@ class PlaybackEngineTest {
         assertEquals("starlight_cafe.nbs", manager.sessionStatus(player.id).orElseThrow().songFileName());
         assertEquals(VanillaInstrument.PLING, player.events.get(player.events.size() - 1).note().instrument());
     }
+
+    @Test
+    void swappingSongsInFolderWithoutEditingConfigImmediatelyPlaysNewSongsAndPreservesGlobalPause(@TempDir Path tempDir) throws Exception {
+        Path songsDir = tempDir.resolve("songs");
+        Files.createDirectories(songsDir);
+
+        // First set of files (with spaces and parentheses, matching live drop-in uploads)
+        Files.write(songsDir.resolve("alpha_bell (1).nbs"), new NbsTestWriter()
+                .name("Alpha Bell").tempoHundredths(1000).songLength(3)
+                .addNote(0, 0, VanillaInstrument.BELL.nbsId(), 45)
+                .addNote(2, 0, VanillaInstrument.BELL.nbsId(), 49)
+                .toBytes());
+        Files.write(songsDir.resolve("beta_chime (1).nbs"), new NbsTestWriter()
+                .name("Beta Chime").tempoHundredths(1000).songLength(3)
+                .addNote(0, 0, VanillaInstrument.CHIME.nbsId(), 50)
+                .toBytes());
+
+        // Legacy config pointing at old removed filenames is NOT edited at all.
+        PluginConfig uneditedLegacyCfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, List.of(
+                "legacy_track_1.nbs",
+                "legacy_track_2.nbs"
+        ));
+
+        FakeClock clock = new FakeClock();
+        PlaybackManager manager = new PlaybackManager();
+        PlaylistSnapshot snap1 = PlaylistLoader.load(manager.nextReloadGeneration(), uneditedLegacyCfg, songsDir);
+        assertTrue(snap1.autoDiscovered());
+        assertEquals(2, snap1.loadedCount());
+        assertTrue(manager.applyReloadSnapshot(snap1, List.of()));
+
+        FakePlayer player = new FakePlayer(clock);
+        assertTrue(manager.handlePlayerJoin(player.target()));
+        clock.advanceTo(0L);
+        assertEquals("alpha_bell (1).nbs", manager.sessionStatus(player.id).orElseThrow().songFileName());
+        assertEquals(VanillaInstrument.BELL, player.events.get(0).note().instrument());
+
+        // Pause globally mid-song, ensure joining player hears nothing, then resume same folder -> preserves tick!
+        assertEquals(1, manager.pauseAll());
+        FakePlayer pausedJoiner = new FakePlayer(clock);
+        assertFalse(manager.handlePlayerJoin(pausedJoiner.target()));
+        int eventsAtPause = player.events.size();
+        clock.advanceTo(20L);
+        assertEquals(eventsAtPause, player.events.size());
+        assertTrue(pausedJoiner.events.isEmpty());
+
+        PlaylistSnapshot resumeSnap = PlaylistLoader.load(manager.nextReloadGeneration(), uneditedLegacyCfg, songsDir);
+        assertTrue(manager.applyReloadSnapshot(resumeSnap, List.of(player.target(), pausedJoiner.target())));
+        assertFalse(manager.isGloballyPaused());
+        clock.advanceTo(24L);
+        // Preserved alpha_bell (1).nbs plays its second note (key 49) instead of restarting at key 45
+        assertEquals("alpha_bell (1).nbs", manager.sessionStatus(player.id).orElseThrow().songFileName());
+        assertTrue(player.events.size() > eventsAtPause);
+        assertNotEquals(player.events.get(0).note().pitch(), player.events.get(eventsAtPause).note().pitch());
+
+        // Now delete old files, drop completely different file without editing config, and reload!
+        Files.delete(songsDir.resolve("alpha_bell (1).nbs"));
+        Files.delete(songsDir.resolve("beta_chime (1).nbs"));
+        Files.write(songsDir.resolve("gamma_flute.nbs"), new NbsTestWriter()
+                .name("Gamma Flute").tempoHundredths(1000).songLength(3)
+                .addNote(0, 0, VanillaInstrument.FLUTE.nbsId(), 52)
+                .toBytes());
+
+        int beforeSwap = player.events.size();
+        PlaylistSnapshot snap2 = PlaylistLoader.load(manager.nextReloadGeneration(), uneditedLegacyCfg, songsDir);
+        assertTrue(snap2.autoDiscovered());
+        assertEquals(1, snap2.loadedCount());
+        assertTrue(manager.applyReloadSnapshot(snap2, List.of(player.target())));
+        clock.advanceTo(24L);
+        assertEquals("gamma_flute.nbs", manager.sessionStatus(player.id).orElseThrow().songFileName());
+        assertEquals(VanillaInstrument.FLUTE, player.events.get(beforeSwap).note().instrument());
+    }
 }

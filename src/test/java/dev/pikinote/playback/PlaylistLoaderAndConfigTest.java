@@ -364,4 +364,92 @@ class PlaylistLoaderAndConfigTest {
             assertTrue(ambigSnap.results().get(1).loaded(), "Exact-case match must always win");
         }
     }
+
+    @Test
+    void autoDiscoversSongsWhenPlaylistIsEmptyOrAllConfiguredEntriesAreMissingWithoutMaskingExplicitOrBrokenConfigs(@TempDir Path tempDir) throws Exception {
+        Path songsDir = tempDir.resolve("songs");
+        Files.createDirectories(songsDir);
+
+        byte[] s1 = new NbsTestWriter().name("Deck Bell").addNote(0, 0, 7, 45).toBytes();
+        byte[] s2 = new NbsTestWriter().name("Jingle Bell").addNote(0, 0, 7, 47).toBytes();
+        byte[] s3 = new NbsTestWriter().name("Wish Bell").addNote(0, 0, 7, 49).toBytes();
+        Files.write(songsDir.resolve("we_wish_you_a_merry_christmas_bell (1).nbs"), s3);
+        Files.write(songsDir.resolve("deck_the_halls_bell (1).nbs"), s1);
+        Files.write(songsDir.resolve("jingle_bells_bell (1).nbs"), s2);
+
+        // 1. Exact user scenario: pre-existing config.yml still lists 3 missing old filenames,
+        // while songs/ holds 3 replacement .nbs files with spaces and parentheses.
+        PluginConfig staleCfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, List.of(
+                "old_missing_one.nbs",
+                "old_missing_two.nbs",
+                "old_missing_three.nbs"
+        ));
+        PlaylistSnapshot fallbackSnap = PlaylistLoader.load(1L, staleCfg, songsDir);
+        assertTrue(fallbackSnap.autoDiscovered());
+        assertFalse(fallbackSnap.autoDiscoveryNotice().isEmpty());
+        assertTrue(fallbackSnap.autoDiscoveryNotice().contains("old_missing_one.nbs"));
+        assertEquals(3, fallbackSnap.loadedCount());
+        assertEquals(0, fallbackSnap.failedCount());
+        assertEquals(
+                List.of(
+                        "deck_the_halls_bell (1).nbs",
+                        "jingle_bells_bell (1).nbs",
+                        "we_wish_you_a_merry_christmas_bell (1).nbs"
+                ),
+                fallbackSnap.loadedSongs().stream().map(s -> s.fileName()).toList()
+        );
+
+        // 2. Empty playlist: [] auto-discovers all .nbs files cleanly with zero warning notice.
+        PlaylistSnapshot emptyCfgSnap = PlaylistLoader.load(2L, PluginConfig.defaults(), songsDir);
+        assertTrue(emptyCfgSnap.autoDiscovered());
+        assertEquals("", emptyCfgSnap.autoDiscoveryNotice());
+        assertEquals(3, emptyCfgSnap.loadedCount());
+        assertEquals(0, emptyCfgSnap.failedCount());
+
+        // 3. Explicit playlist matching at least one file strictly respects order and excludes unconfigured files.
+        PluginConfig explicitCfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, List.of(
+                "we_wish_you_a_merry_christmas_bell (1).nbs",
+                "deck_the_halls_bell (1).nbs"
+        ));
+        PlaylistSnapshot explicitSnap = PlaylistLoader.load(3L, explicitCfg, songsDir);
+        assertFalse(explicitSnap.autoDiscovered());
+        assertEquals(2, explicitSnap.loadedCount());
+        assertEquals("we_wish_you_a_merry_christmas_bell (1).nbs", explicitSnap.loadedSongs().get(0).fileName());
+        assertEquals("deck_the_halls_bell (1).nbs", explicitSnap.loadedSongs().get(1).fileName());
+
+        // 4. Malformed file in songs/ is reported gracefully during auto-discovery without stopping valid tracks.
+        Files.writeString(songsDir.resolve("zz_corrupt.nbs"), "not nbs", StandardCharsets.UTF_8);
+        PlaylistSnapshot mixedAuto = PlaylistLoader.load(4L, PluginConfig.defaults(), songsDir);
+        assertTrue(mixedAuto.autoDiscovered());
+        assertEquals(3, mixedAuto.loadedCount());
+        assertEquals(1, mixedAuto.failedCount());
+
+        // 5. Explicitly configuring only a corrupt file does NOT silently auto-discover other songs.
+        PluginConfig onlyCorrupt = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, List.of("zz_corrupt.nbs"));
+        PlaylistSnapshot corruptSnap = PlaylistLoader.load(5L, onlyCorrupt, songsDir);
+        assertFalse(corruptSnap.autoDiscovered());
+        assertEquals(0, corruptSnap.loadedCount());
+        assertEquals(1, corruptSnap.failedCount());
+
+        // 6. Fatal config.yml parse error disables auto-discovery so broken configs are never silently bypassed.
+        Path brokenCfg = tempDir.resolve("broken-config.yml");
+        Files.writeString(brokenCfg, "playlist: [unclosed\n", StandardCharsets.UTF_8);
+        PaperConfigReader.ReadResult brokenRead = PaperConfigReader.readWithDiagnostics(brokenCfg, null);
+        assertTrue(brokenRead.fatalError());
+        PlaylistSnapshot brokenSnap = PlaylistLoader.load(
+                6L, brokenRead.config(), songsDir, brokenRead.issues(), !brokenRead.fatalError()
+        );
+        assertFalse(brokenSnap.autoDiscovered());
+        assertEquals(0, brokenSnap.loadedCount());
+        assertFalse(brokenSnap.configIssues().isEmpty());
+        assertFalse(brokenSnap.availableSongs().isEmpty());
+
+        // 7. Missing configured entries with an empty songs/ folder still report File not found.
+        Path emptyDir = tempDir.resolve("empty-songs");
+        PlaylistSnapshot missingInEmpty = PlaylistLoader.load(7L, staleCfg, emptyDir);
+        assertFalse(missingInEmpty.autoDiscovered());
+        assertEquals(0, missingInEmpty.loadedCount());
+        assertEquals(3, missingInEmpty.failedCount());
+        assertTrue(missingInEmpty.results().stream().allMatch(r -> r.errorMessage().contains("File not found")));
+    }
 }

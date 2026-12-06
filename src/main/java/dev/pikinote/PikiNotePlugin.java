@@ -113,7 +113,8 @@ public final class PikiNotePlugin extends JavaPlugin {
                     generation,
                     config,
                     songsDir,
-                    configResult.issues()
+                    configResult.issues(),
+                    !configResult.fatalError()
             );
             long durationMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
@@ -192,10 +193,15 @@ public final class PikiNotePlugin extends JavaPlugin {
                 activeSessions
         ));
 
-        if (snapshot.results().isEmpty() && !snapshot.availableSongs().isEmpty()) {
+        if (!snapshot.autoDiscoveryNotice().isEmpty()) {
+            getLogger().warning(snapshot.autoDiscoveryNotice());
+        } else if (snapshot.autoDiscovered()) {
+            getLogger().info("Auto-discovered " + snapshot.results().size()
+                    + " .nbs file(s) from plugins/PikiNote/songs/ (playlist in config.yml is empty).");
+        } else if (snapshot.results().isEmpty() && !snapshot.availableSongs().isEmpty()) {
             getLogger().info("Playlist is empty in config.yml, but found " + snapshot.availableSongs().size()
                     + " .nbs file(s) in plugins/PikiNote/songs/: " + String.join(", ", snapshot.availableSongs())
-                    + ". List them under 'playlist:' in config.yml and run /pikinote reload.");
+                    + ". Fix config.yml and run /pikinote reload.");
         }
 
         for (int i = 0; i < snapshot.results().size(); i++) {
