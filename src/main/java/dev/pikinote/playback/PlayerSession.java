@@ -18,6 +18,20 @@ import java.util.UUID;
  */
 public final class PlayerSession {
 
+    /**
+     * Immutable snapshot of a paused player's playback cursor, preserved across global pause
+     * until resumed by {@code /pikinote reload}.
+     */
+    public record SavedPosition(
+            String songFileName,
+            int songIndex,
+            int nextFrameIndex,
+            long songElapsedServerTicks,
+            int currentNbsTick,
+            boolean initialTickExecuted
+    ) {
+    }
+
     private final UUID playerId;
     private final long sessionId;
     private final PlaylistSnapshot snapshot;
@@ -30,6 +44,8 @@ public final class PlayerSession {
     private long songElapsedServerTicks = 0L;
     private int currentNbsTick = 0;
     private boolean started = false;
+    private boolean initialTickExecuted = false;
+    private boolean paused = false;
     private boolean stopped = false;
     private boolean terminationNotified = false;
     private long taskToken = 0L;
@@ -70,6 +86,22 @@ public final class PlayerSession {
         return stopped;
     }
 
+    public synchronized boolean isPaused() {
+        return paused && !stopped;
+    }
+
+    public synchronized SavedPosition capturePosition() {
+        NbsSong song = snapshot.loadedSongs().get(songIndex);
+        return new SavedPosition(
+                song.fileName(),
+                songIndex,
+                nextFrameIndex,
+                songElapsedServerTicks,
+                currentNbsTick,
+                initialTickExecuted
+        );
+    }
+
     public synchronized SessionStatus status() {
         NbsSong song = snapshot.loadedSongs().get(songIndex);
         return new SessionStatus(
@@ -81,6 +113,7 @@ public final class PlayerSession {
                 currentNbsTick,
                 songElapsedServerTicks,
                 started,
+                paused,
                 stopped
         );
     }
@@ -100,6 +133,8 @@ public final class PlayerSession {
             return false;
         }
         started = true;
+        initialTickExecuted = false;
+        paused = false;
         songIndex = 0;
         nextFrameIndex = 0;
         songElapsedServerTicks = 0L;
@@ -111,6 +146,95 @@ public final class PlayerSession {
     }
 
     /**
+     * Starts this session by resuming a previously paused {@link SavedPosition} without resetting
+     * to tick zero when the saved song is still present in the playlist. Falls back to song 0, tick 0
+     * if that song was removed from the reloaded playlist.
+     *
+     * @return {@code true} if the continuation task was scheduled successfully.
+     */
+    public synchronized boolean startFromPosition(SavedPosition position) {
+        Objects.requireNonNull(position, "position");
+        if (started || stopped) {
+            return false;
+        }
+        if (!sink.isOnline()) {
+            stop();
+            return false;
+        }
+
+        List<NbsSong> songs = snapshot.loadedSongs();
+        int matchedIndex = findMatchingSongIndex(songs, position.songFileName(), position.songIndex());
+        if (matchedIndex < 0) {
+            return start(0L);
+        }
+
+        if (!position.initialTickExecuted()) {
+            started = true;
+            initialTickExecuted = false;
+            paused = false;
+            songIndex = matchedIndex;
+            nextFrameIndex = 0;
+            songElapsedServerTicks = 0L;
+            currentNbsTick = 0;
+            return scheduleNext(0L, 0L);
+        }
+
+        NbsSong matchedSong = songs.get(matchedIndex);
+        List<TickFrame> frames = matchedSong.frames();
+        int tempoHundredths = matchedSong.header().tempoHundredths();
+
+        int resumedFrame = 0;
+        while (resumedFrame < frames.size() && frames.get(resumedFrame).tick() <= position.currentNbsTick()) {
+            resumedFrame++;
+        }
+
+        started = true;
+        initialTickExecuted = true;
+        paused = false;
+        songIndex = matchedIndex;
+        nextFrameIndex = resumedFrame;
+        songElapsedServerTicks = Math.max(0L, position.songElapsedServerTicks());
+        currentNbsTick = Math.max(0, position.currentNbsTick());
+
+        if (nextFrameIndex < frames.size()) {
+            long nextServerTick = TickSchedule.nbsTickToServerTick(frames.get(nextFrameIndex).tick(), tempoHundredths);
+            long delay = Math.max(1L, nextServerTick - songElapsedServerTicks);
+            return scheduleNext(delay, delay);
+        }
+
+        long endServerTick = TickSchedule.songEndServerTick(matchedSong, snapshot.config().songGapTicks());
+        if (songElapsedServerTicks < endServerTick) {
+            long delay = endServerTick - songElapsedServerTicks;
+            return scheduleNext(delay, delay);
+        }
+        return scheduleNext(0L, 0L);
+    }
+
+    /**
+     * Suspends scheduled playback immediately and silences ringing note-block sounds for this player
+     * while preserving current song index and tick progress. Does not terminate or unregister the session.
+     *
+     * @return {@code true} if the session transitioned from active to paused.
+     */
+    public boolean pause() {
+        ScheduledHandle toCancel;
+        synchronized (this) {
+            if (stopped || paused) {
+                return false;
+            }
+            paused = true;
+            taskToken++;
+            toCancel = activeTask;
+            activeTask = null;
+        }
+        if (toCancel != null) {
+            toCancel.cancel();
+        }
+        sink.stopPlayingSounds();
+        return true;
+    }
+
+    /**
      * Stops this session immediately, cancels its active scheduled task if any, and triggers cleanup once.
      * Safe to invoke from any thread and idempotent across repeated calls.
      */
@@ -119,6 +243,7 @@ public final class PlayerSession {
         boolean notify;
         synchronized (this) {
             stopped = true;
+            paused = false;
             taskToken++;
             toCancel = activeTask;
             activeTask = null;
@@ -135,10 +260,11 @@ public final class PlayerSession {
 
     private void onWakeUp(long expectedToken, long advanceServerTicks) {
         synchronized (this) {
-            if (stopped || expectedToken != taskToken) {
+            if (stopped || paused || expectedToken != taskToken) {
                 return;
             }
             activeTask = null;
+            initialTickExecuted = true;
 
             if (!sink.isOnline()) {
                 stop();
@@ -202,7 +328,7 @@ public final class PlayerSession {
     }
 
     private boolean scheduleNext(long delayTicks, long advanceServerTicks) {
-        if (stopped) {
+        if (stopped || paused) {
             return false;
         }
         long token = ++taskToken;
@@ -222,10 +348,23 @@ public final class PlayerSession {
     private void onRetired(long expectedToken) {
         boolean shouldStop;
         synchronized (this) {
-            shouldStop = !stopped && expectedToken == taskToken;
+            shouldStop = !stopped && !paused && expectedToken == taskToken;
         }
         if (shouldStop) {
             stop();
         }
+    }
+
+    private static int findMatchingSongIndex(List<NbsSong> songs, String fileName, int preferredIndex) {
+        if (preferredIndex >= 0 && preferredIndex < songs.size()
+                && songs.get(preferredIndex).fileName().equals(fileName)) {
+            return preferredIndex;
+        }
+        for (int i = 0; i < songs.size(); i++) {
+            if (songs.get(i).fileName().equals(fileName)) {
+                return i;
+            }
+        }
+        return -1;
     }
 }

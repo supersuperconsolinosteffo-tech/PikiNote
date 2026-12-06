@@ -39,7 +39,7 @@ class PluginMetadataTest {
             assertNotNull(yml.getConfigurationSection("commands"));
             assertEquals(Set.of("pikinote"), yml.getConfigurationSection("commands").getKeys(false));
             assertEquals("pikinote.admin", yml.getString("commands/pikinote/permission"));
-            assertEquals("/pikinote <reload|info>", yml.getString("commands/pikinote/usage"));
+            assertEquals("/pikinote <reload|info|stop>", yml.getString("commands/pikinote/usage"));
 
             assertNotNull(yml.getConfigurationSection("permissions"));
             assertEquals(Set.of("pikinote.admin"), yml.getConfigurationSection("permissions").getKeys(false));

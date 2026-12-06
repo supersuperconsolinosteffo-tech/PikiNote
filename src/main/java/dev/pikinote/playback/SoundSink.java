@@ -15,4 +15,10 @@ public interface SoundSink {
     boolean isOnline();
 
     void playNote(PlayableNote note, float masterVolume);
+
+    /**
+     * Immediately silences currently ringing note-block sounds for this single player only.
+     */
+    default void stopPlayingSounds() {
+    }
 }

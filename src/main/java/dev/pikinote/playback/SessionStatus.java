@@ -14,6 +14,7 @@ public record SessionStatus(
         int currentNbsTick,
         long songElapsedServerTicks,
         boolean started,
+        boolean paused,
         boolean stopped
 ) {
 }

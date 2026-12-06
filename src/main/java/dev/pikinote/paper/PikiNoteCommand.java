@@ -24,16 +24,16 @@ import java.util.function.Consumer;
 import java.util.function.IntSupplier;
 
 /**
- * Handles the administrative {@code /pikinote} command with strictly two subcommands:
- * {@code /pikinote reload} and {@code /pikinote info}.
+ * Handles the administrative {@code /pikinote} command with subcommands:
+ * {@code /pikinote reload}, {@code /pikinote info}, and {@code /pikinote stop}.
  * <p>
- * Both subcommands and tab completions require {@code pikinote.admin} (default: OP only).
+ * All subcommands and tab completions require {@code pikinote.admin} (default: OP only).
  */
 public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
 
     public static final String ADMIN_PERMISSION = "pikinote.admin";
     public static final String TARGET_MINECRAFT_VERSION = "1.21.11";
-    private static final List<String> SUBCOMMANDS = List.of("reload", "info");
+    private static final List<String> SUBCOMMANDS = List.of("reload", "info", "stop");
 
     /**
      * Outcome delivered to the command sender once an asynchronous reload finishes.
@@ -99,6 +99,7 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
         switch (sub) {
             case "reload" -> handleReload(sender);
             case "info" -> handleInfo(sender);
+            case "stop" -> handleStop(sender);
             default -> sendUsage(sender, label);
         }
         return true;
@@ -122,6 +123,25 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
             }
         }
         return matches;
+    }
+
+    private void handleStop(CommandSender sender) {
+        boolean alreadyPaused = playbackManager.isGloballyPaused();
+        int newlyPaused = playbackManager.pauseAll();
+        int totalPaused = playbackManager.pausedSessionCount();
+
+        if (alreadyPaused && newlyPaused == 0) {
+            sender.sendMessage(prefix()
+                    .append(Component.text("Music playback is already globally paused (", NamedTextColor.YELLOW))
+                    .append(Component.text(totalPaused + (totalPaused == 1 ? " session preserved" : " sessions preserved"), NamedTextColor.WHITE))
+                    .append(Component.text("). Run /pikinote reload to resume.", NamedTextColor.YELLOW)));
+            return;
+        }
+
+        sender.sendMessage(prefix()
+                .append(Component.text("Music playback paused globally (", NamedTextColor.GREEN))
+                .append(Component.text(totalPaused + (totalPaused == 1 ? " player session paused" : " player sessions paused"), NamedTextColor.WHITE))
+                .append(Component.text(" with progress preserved). Joining and reconnecting players will not hear music until /pikinote reload is executed.", NamedTextColor.GREEN)));
     }
 
     private void handleReload(CommandSender sender) {
@@ -204,6 +224,7 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
     private void handleInfo(CommandSender sender) {
         Optional<PlaylistSnapshot> optionalSnapshot = playbackManager.currentSnapshot();
         int activeSessions = playbackManager.activeSessionCount();
+        int pausedSessions = playbackManager.pausedSessionCount();
         int onlinePlayers = onlinePlayerCountSupplier.getAsInt();
 
         sender.sendMessage(Component.text("=== PikiNote Info ===", NamedTextColor.GOLD, TextDecoration.BOLD));
@@ -215,12 +236,15 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
                         + " | Java " + environment.javaVersion(),
                 NamedTextColor.AQUA
         ));
-        sender.sendMessage(labelValue("Playback Status", playbackManager.playbackStatusSummary(), NamedTextColor.GREEN));
         sender.sendMessage(labelValue(
-                "Active Sessions",
-                activeSessions + " active (" + onlinePlayers + " online player" + (onlinePlayers == 1 ? "" : "s") + ")",
-                NamedTextColor.WHITE
+                "Playback Status",
+                playbackManager.playbackStatusSummary(),
+                playbackManager.isGloballyPaused() ? NamedTextColor.YELLOW : NamedTextColor.GREEN
         ));
+        String sessionValue = (pausedSessions > 0)
+                ? activeSessions + " active, " + pausedSessions + " paused (" + onlinePlayers + " online player" + (onlinePlayers == 1 ? "" : "s") + ")"
+                : activeSessions + " active (" + onlinePlayers + " online player" + (onlinePlayers == 1 ? "" : "s") + ")";
+        sender.sendMessage(labelValue("Active Sessions", sessionValue, NamedTextColor.WHITE));
 
         if (optionalSnapshot.isEmpty()) {
             sender.sendMessage(labelValue("Loaded Songs", "Loading...", NamedTextColor.YELLOW));
@@ -286,7 +310,7 @@ public final class PikiNoteCommand implements CommandExecutor, TabCompleter {
 
     private void sendUsage(CommandSender sender, String label) {
         sender.sendMessage(prefix()
-                .append(Component.text("Usage: /" + label + " <reload|info>", NamedTextColor.YELLOW)));
+                .append(Component.text("Usage: /" + label + " <reload|info|stop>", NamedTextColor.YELLOW)));
     }
 
     private static Component prefix() {

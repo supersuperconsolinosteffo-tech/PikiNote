@@ -22,11 +22,14 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           VERSION=$(grep -E '^pluginVersion=' gradle.properties | cut -d'=' -f2- | tr -d '[:space:]')
-          EXPECTED_TAG="v${VERSION}"
-          if [ "$TAG" != "$EXPECTED_TAG" ]; then
-            echo "::error title=Version Mismatch::Tag '${TAG}' does not match gradle.properties pluginVersion '${VERSION}' (expected '${EXPECTED_TAG}')."
-            exit 1
-          fi
+          python3 - "$TAG" "$VERSION" <<'PY'
+          import re, sys
+          tag, version = sys.argv[1], sys.argv[2]
+          pattern = rf"^v{re.escape(version)}(-r[0-9]+)?$"
+          if not re.match(pattern, tag):
+              print(f"::error title=Version Mismatch::Tag '{tag}' does not match gradle.properties pluginVersion '{version}' (expected 'v{version}' or 'v{version}-r<n>').")
+              sys.exit(1)
+          PY
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error title=Release Exists::GitHub Release '${TAG}' already exists; refusing to overwrite."
             exit 1
@@ -131,20 +134,28 @@ jobs:
         run: |
           set -euo pipefail
           cat > /tmp/release-notes.md <<EOF
-          ## PikiNote ${TAG}
+          ## PikiNote ${VERSION}
 
           Lightweight, standalone per-player Minecraft NBS music playlist plugin for **Paper 1.21.11** (Java 21) using vanilla Note Block sound events with zero external dependencies, mods, or resource packs.
 
           ### What's Changed
           - **Removed bundled songs for year-round use:** None of the previously bundled \`.nbs\` arrangements (\`jingle_bells_starlight.nbs\`, \`We-Wish-You-A-Merry-Christmas.nbs\`, \`Deck-The-Halls.nbs\`) are packaged inside \`PikiNote-${VERSION}.jar\`, and automatic song extraction/restoration on startup has been removed.
+          - **New \`/pikinote stop\` command (global pause):** Restricted to \`pikinote.admin\` (default: OP). Immediately pauses music for every online player, cancels all scheduled playback tasks, silences ringing note-block sounds, preserves each player's current song and tick position without shutting down the plugin or touching \`.nbs\` files, and prevents joining or reconnecting players from hearing music until \`/pikinote reload\` is executed or the server restarts.
+          - **Clean resume on \`/pikinote reload\`:** Clears the global pause, reloads \`config.yml\` and \`plugins/PikiNote/songs/*.nbs\` asynchronously, resumes still-online paused players from their preserved positions (falling back to track 1, tick 0 if their song was removed), and restores automatic playback for joining players.
           - **Clean first-run setup:** On startup, PikiNote automatically generates \`plugins/PikiNote/config.yml\` and creates an **empty** \`plugins/PikiNote/songs/\` directory. Missing files listed in \`config.yml\` are reported cleanly without crashing.
-          - **Independent per-player playback:** Every player receives an isolated playback session starting at track 1, tick 0 using Paper's \`EntityScheduler\` and strictly player-targeted \`Player#playSound\` playback.
+          - **Independent per-player playback:** Every player receives an isolated playback session using Paper's \`EntityScheduler\` and strictly player-targeted \`Player#playSound\` playback.
+
+          ### Commands & Permission
+          - \`/pikinote reload\` — Reload config/songs asynchronously and resume from global pause.
+          - \`/pikinote info\` — Show version, compatibility, loaded playlist, active/paused sessions, and status.
+          - \`/pikinote stop\` — Globally pause playback across all players while preserving progress.
+          - Permission node: \`pikinote.admin\` (default: \`op\`).
 
           ### Adding Your Own Songs
           1. Place \`PikiNote-${VERSION}.jar\` into your Paper **1.21.11** server's \`plugins/\` folder and start the server.
           2. Upload your desired \`.nbs\` files manually into \`plugins/PikiNote/songs/\`.
           3. List the filenames in order under \`playlist:\` in \`plugins/PikiNote/config.yml\`.
-          4. Run \`/pikinote reload\` (requires \`pikinote.admin\`, default: OP) to validate and start playback, or \`/pikinote info\` to inspect status.
+          4. Run \`/pikinote reload\` to validate and start playback, or \`/pikinote info\` to inspect status.
 
           ### Artifact Checksum
           - **File:** \`PikiNote-${VERSION}.jar\` (\`${JAR_SIZE}\` bytes)
@@ -153,7 +164,8 @@ jobs:
 
           gh release create "$TAG" "$JAR" \
             --verify-tag \
-            --title "PikiNote ${TAG}" \
+            --latest \
+            --title "PikiNote ${VERSION}" \
             --notes-file /tmp/release-notes.md
 
           RELEASE_URL=$(gh release view "$TAG" --json url --jq '.url')

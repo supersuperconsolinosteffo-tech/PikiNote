@@ -21,7 +21,7 @@ class PaperSoundSinkTest {
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getUniqueId" -> id;
                     case "isOnline" -> online;
-                    case "playSound" -> {
+                    case "playSound", "stopSound" -> {
                         playSoundCalls.incrementAndGet();
                         yield null;
                     }
@@ -38,6 +38,7 @@ class PaperSoundSinkTest {
         assertEquals(offlineId, offlineSink.playerId());
         assertFalse(offlineSink.isOnline());
         offlineSink.playNote(new PlayableNote(VanillaInstrument.HARP, 1.0f, 1.0f, 0.0), 1.0f);
+        offlineSink.stopPlayingSounds();
         assertEquals(0, offlineCalls.get());
 
         UUID onlineId = UUID.randomUUID();

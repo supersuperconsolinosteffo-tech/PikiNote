@@ -2,6 +2,7 @@ package dev.pikinote.paper;
 
 import dev.pikinote.nbs.PitchConverter;
 import dev.pikinote.nbs.PlayableNote;
+import dev.pikinote.nbs.VanillaInstrument;
 import dev.pikinote.playback.SoundSink;
 import org.bukkit.Location;
 import org.bukkit.Sound;
@@ -56,6 +57,16 @@ public final class PaperSoundSink implements SoundSink {
             double[] delta = PitchConverter.horizontalStereoOffset(eye.getYaw(), note.panningBlockOffset());
             eye.add(delta[0], 0.0, delta[1]);
             player.playSound(eye, sound, category, volume, note.pitch());
+        }
+    }
+
+    @Override
+    public void stopPlayingSounds() {
+        if (!player.isOnline()) {
+            return;
+        }
+        for (VanillaInstrument instrument : VanillaInstrument.values()) {
+            player.stopSound(PaperInstrumentMapper.toBukkitSound(instrument), category);
         }
     }
 }

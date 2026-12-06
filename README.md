@@ -116,16 +116,17 @@ playlist:
 
 ## Commands & Permissions
 
-PikiNote intentionally provides only two administrative subcommands (no GUIs, no player controls, no pause/skip commands, no region system):
+PikiNote provides three administrative subcommands (no GUIs, no player controls, no region system):
 
 | Command | Permission | Description |
 |---------|------------|-------------|
-| `/pikinote reload` | `pikinote.admin` | Asynchronously reloads `config.yml` and `.nbs` files, validates every track, reports `[OK]` / `[FAIL]` / `[WARN]` per track, stops previous sessions, and restarts active sessions cleanly without duplicates. |
-| `/pikinote info` | `pikinote.admin` | Displays plugin version, Paper/Minecraft compatibility info, loaded/failed song counts, playlist order with tempos and durations, active player sessions, and playback status. |
+| `/pikinote reload` | `pikinote.admin` | Asynchronously reloads `config.yml` and `.nbs` files, validates every track, reports `[OK]` / `[FAIL]` / `[WARN]` per track, clears any active global pause, resumes preserved player sessions (or restarts cleanly during normal reload) without duplicates. |
+| `/pikinote info` | `pikinote.admin` | Displays plugin version, Paper/Minecraft compatibility info, loaded/failed song counts, playlist order with tempos and durations, active/paused player sessions, and playback status. |
+| `/pikinote stop` | `pikinote.admin` | Globally pauses music playback for every online player while preserving playback progress, cancels all scheduled playback tasks, silences ringing note-block sounds, and prevents joining or reconnecting players from hearing music until `/pikinote reload` is executed or the server restarts. Does not disable the plugin or modify `.nbs` files. |
 
 | Permission | Default | Description |
 |------------|---------|-------------|
-| `pikinote.admin` | `op` | Grants access to `/pikinote reload` and `/pikinote info` (including tab completion). Unauthorized players receive a clear permission error. |
+| `pikinote.admin` | `op` | Grants access to `/pikinote reload`, `/pikinote info`, and `/pikinote stop` (including tab completion). Assign this permission node to staff ranks via your permissions plugin if desired. Unauthorized players receive a clear permission error. |
 
 ---
 

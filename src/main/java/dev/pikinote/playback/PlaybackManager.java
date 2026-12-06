@@ -2,7 +2,9 @@ package dev.pikinote.playback;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -14,7 +16,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * Coordinates all independent per-player {@link PlayerSession} instances.
  * <p>
  * Enforces strictly one active session per online player, zero shared playback position or global timer,
- * clean disconnect teardown, generation-guarded reload application without duplicate tasks, and safe shutdown.
+ * clean disconnect teardown, global pause via {@code /pikinote stop} preserving playback progress,
+ * generation-guarded reload application without duplicate tasks, and safe shutdown.
  */
 public final class PlaybackManager {
 
@@ -22,6 +25,7 @@ public final class PlaybackManager {
     private final AtomicReference<PlaylistSnapshot> currentSnapshot = new AtomicReference<>();
     private final AtomicLong reloadGeneration = new AtomicLong(0L);
     private final AtomicLong sessionIdGenerator = new AtomicLong(0L);
+    private volatile boolean globallyPaused = false;
 
     /**
      * Allocates a new monotonically increasing generation token for an upcoming asynchronous reload.
@@ -38,14 +42,40 @@ public final class PlaybackManager {
     }
 
     /**
-     * Returns the number of currently active (non-stopped) player playback sessions.
+     * Returns whether music playback is currently paused globally via {@code /pikinote stop}.
      */
-    public int activeSessionCount() {
-        return sessions.size();
+    public boolean isGloballyPaused() {
+        return globallyPaused;
     }
 
     /**
-     * Returns an immutable status view of the specified player's active session, if any.
+     * Returns the number of currently actively playing (non-paused, non-stopped) player playback sessions.
+     */
+    public int activeSessionCount() {
+        int count = 0;
+        for (PlayerSession session : sessions.values()) {
+            if (!session.isStopped() && !session.isPaused()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Returns the number of currently paused player sessions with preserved playback positions.
+     */
+    public int pausedSessionCount() {
+        int count = 0;
+        for (PlayerSession session : sessions.values()) {
+            if (session.isPaused()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Returns an immutable status view of the specified player's active or paused session, if any.
      */
     public Optional<SessionStatus> sessionStatus(UUID playerId) {
         PlayerSession session = sessions.get(playerId);
@@ -54,13 +84,16 @@ public final class PlaybackManager {
 
     /**
      * Handles a player joining the server by starting a fresh, independent playback session
-     * at the beginning of the playlist (song 0, tick 0) when auto-play is enabled and songs are loaded.
-     * Existing sessions for all other players are untouched.
+     * at the beginning of the playlist (song 0, tick 0) when auto-play is enabled, songs are loaded,
+     * and playback is not globally paused. Existing sessions for all other players are untouched.
      *
      * @return {@code true} if a session was started for this player.
      */
     public synchronized boolean handlePlayerJoin(PlayerTarget target) {
         Objects.requireNonNull(target, "target");
+        if (globallyPaused) {
+            return false;
+        }
         PlaylistSnapshot snapshot = currentSnapshot.get();
         if (snapshot == null || !snapshot.config().autoPlayOnJoin() || !snapshot.hasSongs()) {
             return false;
@@ -69,9 +102,9 @@ public final class PlaybackManager {
     }
 
     /**
-     * Stops and cleans up the disconnecting player's playback session without affecting any other player.
+     * Stops and cleans up the disconnecting player's active or paused playback session without affecting any other player.
      *
-     * @return {@code true} if an active session was stopped.
+     * @return {@code true} if a session was stopped and removed.
      */
     public synchronized boolean handlePlayerQuit(UUID playerId) {
         Objects.requireNonNull(playerId, "playerId");
@@ -84,11 +117,35 @@ public final class PlaybackManager {
     }
 
     /**
-     * Atomically applies a newly loaded {@link PlaylistSnapshot} if its generation is still current.
-     * Stops every existing player session first so reload can never leak tasks or produce overlapping music,
-     * then starts a fresh independent session for each online player if auto-play is enabled and songs exist.
+     * Enables global pause across the server: immediately suspends all active sessions, cancels their
+     * scheduled playback tasks, silences ringing note-block sounds for those players, and blocks playback
+     * for any players joining or reconnecting until {@code /pikinote reload} is executed or the server restarts.
+     * <p>
+     * Each currently active session's song and tick progress is preserved intact. Any asynchronous reload
+     * already in flight prior to this call is invalidated so it cannot inadvertently resume playback.
      *
-     * @return {@code true} if this snapshot was applied, or {@code false} if superseded by a newer reload.
+     * @return Number of sessions that transitioned from active to paused.
+     */
+    public synchronized int pauseAll() {
+        globallyPaused = true;
+        reloadGeneration.incrementAndGet();
+        int newlyPaused = 0;
+        for (PlayerSession session : sessions.values()) {
+            if (session.pause()) {
+                newlyPaused++;
+            }
+        }
+        return newlyPaused;
+    }
+
+    /**
+     * Atomically applies a newly loaded {@link PlaylistSnapshot} if its generation is still current.
+     * Clears any active global pause and stops every existing player session first so reload can never
+     * leak tasks or produce overlapping music. When resuming from a global pause, online players whose
+     * paused song remains in the reloaded playlist continue from their preserved playback position;
+     * players who joined while paused (or whose song was removed) start from song 0, tick 0.
+     *
+     * @return {@code true} if this snapshot was applied, or {@code false} if superseded by a newer reload or pause.
      */
     public synchronized boolean applyReloadSnapshot(
             PlaylistSnapshot newSnapshot,
@@ -101,6 +158,18 @@ public final class PlaybackManager {
             return false;
         }
 
+        boolean wasGloballyPaused = globallyPaused;
+        Map<UUID, PlayerSession.SavedPosition> savedPositions = new HashMap<>();
+        if (wasGloballyPaused) {
+            for (Map.Entry<UUID, PlayerSession> entry : sessions.entrySet()) {
+                PlayerSession session = entry.getValue();
+                if (session.isPaused()) {
+                    savedPositions.put(entry.getKey(), session.capturePosition());
+                }
+            }
+        }
+
+        globallyPaused = false;
         currentSnapshot.set(newSnapshot);
         stopAll();
 
@@ -110,14 +179,19 @@ public final class PlaybackManager {
 
         for (PlayerTarget target : onlinePlayers) {
             if (target != null && target.sink().isOnline()) {
-                startFreshSession(target, newSnapshot, 0L);
+                PlayerSession.SavedPosition saved = savedPositions.get(target.playerId());
+                if (saved != null) {
+                    startResumedSession(target, newSnapshot, saved);
+                } else {
+                    startFreshSession(target, newSnapshot, 0L);
+                }
             }
         }
         return true;
     }
 
     /**
-     * Stops and removes every active player playback session (called on reload and plugin disable).
+     * Stops and removes every active or paused player playback session (called on reload and plugin disable).
      */
     public synchronized void stopAll() {
         List<PlayerSession> active = new ArrayList<>(sessions.values());
@@ -131,6 +205,13 @@ public final class PlaybackManager {
      * Human-readable summary of current playback state for {@code /pikinote info}.
      */
     public String playbackStatusSummary() {
+        if (globallyPaused) {
+            int paused = pausedSessionCount();
+            return paused > 0
+                    ? "Paused globally (" + paused + (paused == 1 ? " session preserved" : " sessions preserved")
+                    + "; run /pikinote reload to resume)"
+                    : "Paused globally (run /pikinote reload to resume)";
+        }
         PlaylistSnapshot snapshot = currentSnapshot.get();
         if (snapshot == null) {
             return "Loading initial playlist...";
@@ -149,6 +230,28 @@ public final class PlaybackManager {
     }
 
     private boolean startFreshSession(PlayerTarget target, PlaylistSnapshot snapshot, long initialDelayTicks) {
+        PlayerSession session = registerSession(target, snapshot);
+        boolean scheduled = session.start(initialDelayTicks);
+        if (!scheduled) {
+            sessions.remove(target.playerId(), session);
+        }
+        return scheduled;
+    }
+
+    private boolean startResumedSession(
+            PlayerTarget target,
+            PlaylistSnapshot snapshot,
+            PlayerSession.SavedPosition savedPosition
+    ) {
+        PlayerSession session = registerSession(target, snapshot);
+        boolean scheduled = session.startFromPosition(savedPosition);
+        if (!scheduled) {
+            sessions.remove(target.playerId(), session);
+        }
+        return scheduled;
+    }
+
+    private PlayerSession registerSession(PlayerTarget target, PlaylistSnapshot snapshot) {
         UUID playerId = target.playerId();
         long sessionId = sessionIdGenerator.incrementAndGet();
 
@@ -174,11 +277,6 @@ public final class PlaybackManager {
         if (previous != null) {
             previous.stop();
         }
-
-        boolean scheduled = session.start(initialDelayTicks);
-        if (!scheduled) {
-            sessions.remove(playerId, session);
-        }
-        return scheduled;
+        return session;
     }
 }

@@ -110,6 +110,7 @@ class PlaybackEngineTest {
         final List<PlayedEvent> events = new ArrayList<>();
         final List<FakeHandle> scheduledHandles = new ArrayList<>();
         final AtomicInteger wakeUps = new AtomicInteger();
+        final AtomicInteger stopSoundsCalls = new AtomicInteger();
         boolean online = true;
         boolean retired = false;
 
@@ -132,6 +133,11 @@ class PlaybackEngineTest {
                 @Override
                 public void playNote(PlayableNote note, float masterVolume) {
                     events.add(new PlayedEvent(clock.now(), id, note, masterVolume));
+                }
+
+                @Override
+                public void stopPlayingSounds() {
+                    stopSoundsCalls.incrementAndGet();
                 }
             };
             PlayerTaskScheduler scheduler = (delayTicks, task, onRetired) -> {
@@ -556,5 +562,183 @@ class PlaybackEngineTest {
         clock.advanceTo(12L);
         assertTrue(player.events.size() >= 5);
         assertEquals("fast.nbs", manager.sessionStatus(player.id).orElseThrow().songFileName());
+    }
+
+    @Test
+    void globalPauseSilencesEveryoneBlocksJoinsAndReconnectsAndResumesPreservedPositionsOnReload() throws Exception {
+        FakeClock clock = new FakeClock();
+        PlaybackManager manager = new PlaybackManager();
+        PluginConfig cfg = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, PluginConfig.DEFAULT_PLAYLIST);
+        PlaylistSnapshot initialSnapshot = loadApprovedSnapshot(manager.nextReloadGeneration(), cfg);
+        manager.applyReloadSnapshot(initialSnapshot, List.of());
+
+        // Alice joins at tick 0; Bob joins at tick 400.
+        FakePlayer alice = new FakePlayer(clock);
+        manager.handlePlayerJoin(alice.target());
+        clock.advanceTo(400L);
+
+        FakePlayer bob = new FakePlayer(clock);
+        manager.handlePlayerJoin(bob.target());
+        clock.advanceTo(950L);
+
+        // At tick 950: Alice is in Song 2 (Deck-The-Halls.nbs), Bob is in Song 1 (We-Wish-You-A-Merry-Christmas.nbs).
+        SessionStatus aliceBefore = manager.sessionStatus(alice.id).orElseThrow();
+        SessionStatus bobBefore = manager.sessionStatus(bob.id).orElseThrow();
+        assertEquals("Deck-The-Halls.nbs", aliceBefore.songFileName());
+        assertTrue(aliceBefore.currentNbsTick() > 0);
+        assertEquals("We-Wish-You-A-Merry-Christmas.nbs", bobBefore.songFileName());
+        assertTrue(bobBefore.currentNbsTick() > 0);
+
+        List<FakeHandle> prePausePending = new ArrayList<>();
+        alice.scheduledHandles.stream().filter(FakeHandle::isPending).forEach(prePausePending::add);
+        bob.scheduledHandles.stream().filter(FakeHandle::isPending).forEach(prePausePending::add);
+        assertEquals(2, prePausePending.size());
+
+        // Start an async reload BEFORE /pikinote stop to verify stop invalidates in-flight reloads.
+        long preStopReloadGen = manager.nextReloadGeneration();
+
+        // Execute global pause (/pikinote stop).
+        int newlyPaused = manager.pauseAll();
+        assertEquals(2, newlyPaused);
+        assertTrue(manager.isGloballyPaused());
+        assertEquals(0, manager.activeSessionCount());
+        assertEquals(2, manager.pausedSessionCount());
+        assertEquals(0, clock.pendingTaskCount(), "All scheduled playback tasks must be cancelled");
+        assertTrue(prePausePending.stream().allMatch(FakeHandle::isCancelled));
+        assertEquals(1, alice.stopSoundsCalls.get());
+        assertEquals(1, bob.stopSoundsCalls.get());
+
+        // Verify exact playback positions are preserved (not reset to tick 0).
+        SessionStatus alicePaused = manager.sessionStatus(alice.id).orElseThrow();
+        assertTrue(alicePaused.paused());
+        assertEquals(aliceBefore.songIndex(), alicePaused.songIndex());
+        assertEquals(aliceBefore.songFileName(), alicePaused.songFileName());
+        assertEquals(aliceBefore.currentNbsTick(), alicePaused.currentNbsTick());
+        assertEquals(aliceBefore.songElapsedServerTicks(), alicePaused.songElapsedServerTicks());
+
+        // In-flight reload created before /pikinote stop must be rejected and NOT resume music.
+        PlaylistSnapshot staleReload = loadApprovedSnapshot(preStopReloadGen, cfg);
+        assertFalse(manager.applyReloadSnapshot(staleReload, List.of(alice.target(), bob.target())));
+        assertTrue(manager.isGloballyPaused());
+        assertEquals(0, clock.pendingTaskCount());
+
+        int aliceCountAtPause = alice.events.size();
+        int bobCountAtPause = bob.events.size();
+
+        // Manually firing stale pre-pause tasks while paused must emit zero notes and zero new tasks.
+        for (FakeHandle stale : prePausePending) {
+            stale.task.run();
+        }
+        assertEquals(aliceCountAtPause, alice.events.size());
+        assertEquals(bobCountAtPause, bob.events.size());
+        assertEquals(0, clock.pendingTaskCount());
+
+        // New player (Charlie) joining while globally paused must NOT start playback.
+        clock.advanceTo(1100L);
+        FakePlayer charlie = new FakePlayer(clock);
+        assertFalse(manager.handlePlayerJoin(charlie.target()));
+        assertTrue(manager.sessionStatus(charlie.id).isEmpty());
+        assertEquals(0, charlie.pendingTaskCount());
+
+        // Existing paused player (Bob) disconnects and reconnects while paused: cleaned up & stays silent.
+        assertTrue(manager.handlePlayerQuit(bob.id));
+        assertEquals(1, manager.pausedSessionCount());
+        assertTrue(manager.sessionStatus(bob.id).isEmpty());
+        FakePlayer bobReconnected = new FakePlayer(clock);
+        PlayerTarget bobReconnectTarget = new PlayerTarget(
+                bob.id, bobReconnected.target().sink(), bobReconnected.target().scheduler()
+        );
+        assertFalse(manager.handlePlayerJoin(bobReconnectTarget));
+        assertEquals(0, clock.pendingTaskCount());
+
+        // Advancing time further while globally paused produces zero notes for everyone.
+        clock.advanceTo(1500L);
+        assertEquals(aliceCountAtPause, alice.events.size());
+        assertEquals(bobCountAtPause, bob.events.size());
+        assertTrue(bobReconnected.events.isEmpty());
+        assertTrue(charlie.events.isEmpty());
+        assertEquals(0, clock.pendingTaskCount());
+
+        // Execute /pikinote reload (new generation): clears global pause, resumes Alice from preserved position,
+        // and starts Charlie & reconnected Bob from song 0, tick 0.
+        PlaylistSnapshot resumedSnapshot = loadApprovedSnapshot(manager.nextReloadGeneration(), cfg);
+        assertTrue(manager.applyReloadSnapshot(
+                resumedSnapshot,
+                List.of(alice.target(), bobReconnectTarget, charlie.target())
+        ));
+        assertFalse(manager.isGloballyPaused());
+        assertEquals(3, manager.activeSessionCount());
+        assertEquals(0, manager.pausedSessionCount());
+        assertEquals(3, clock.pendingTaskCount());
+
+        // Alice stayed in Deck-The-Halls.nbs at her preserved tick (not reset to Jingle Bells tick 0).
+        SessionStatus aliceResumed = manager.sessionStatus(alice.id).orElseThrow();
+        assertFalse(aliceResumed.paused());
+        assertEquals("Deck-The-Halls.nbs", aliceResumed.songFileName());
+        assertEquals(aliceBefore.currentNbsTick(), aliceResumed.currentNbsTick());
+
+        // Determine the exact next unplayed frame in Deck-The-Halls.nbs after Alice's paused tick.
+        NbsSong deckSong = resumedSnapshot.loadedSongs().get(2);
+        var expectedNextFrame = deckSong.frames().stream()
+                .filter(f -> f.tick() > aliceBefore.currentNbsTick())
+                .findFirst()
+                .orElseThrow();
+
+        // Advance clock by 20 ticks: Alice's first resumed note is the exact next frame (no double-play, no reset!).
+        clock.advanceTo(1520L);
+        assertTrue(alice.events.size() > aliceCountAtPause);
+        assertEquals(expectedNextFrame.notes().get(0), alice.events.get(aliceCountAtPause).note());
+
+        // Charlie and reconnected Bob began cleanly at song 0 (jingle_bells_starlight.nbs), tick 0.
+        assertEquals("jingle_bells_starlight.nbs", manager.sessionStatus(charlie.id).orElseThrow().songFileName());
+        assertFalse(charlie.events.isEmpty());
+        assertEquals("jingle_bells_starlight.nbs", manager.sessionStatus(bob.id).orElseThrow().songFileName());
+        assertFalse(bobReconnected.events.isEmpty());
+
+        // New player (Diana) joining AFTER reload automatically starts normal playback.
+        FakePlayer diana = new FakePlayer(clock);
+        assertTrue(manager.handlePlayerJoin(diana.target()));
+        assertEquals(4, manager.activeSessionCount());
+        assertEquals(4, clock.pendingTaskCount());
+    }
+
+    @Test
+    void globalPauseHandlesPreFirstNoteJoinDelayAndRemovedSongFallbackOnReload() throws Exception {
+        byte[] s1Bytes = new NbsTestWriter().songLength(8).tempoHundredths(1000)
+                .addNote(0, 0, 0, 45)
+                .addNote(4, 0, 7, 49)
+                .toBytes();
+        byte[] s2Bytes = new NbsTestWriter().songLength(8).tempoHundredths(1000)
+                .addNote(0, 0, 15, 52)
+                .toBytes();
+        NbsSong s1 = NbsParser.parse("s1.nbs", s1Bytes);
+        NbsSong s2 = NbsParser.parse("s2.nbs", s2Bytes);
+
+        FakeClock clock = new FakeClock();
+        PlaybackManager manager = new PlaybackManager();
+        PluginConfig cfgWithDelay = new PluginConfig(true, 1.0f, 20L, 0L, "RECORDS", true, List.of("s1.nbs", "s2.nbs"));
+        manager.applyReloadSnapshot(snapshotOf(manager.nextReloadGeneration(), cfgWithDelay, s1, s2), List.of());
+
+        // Player paused during join-delay-ticks before tick 0 executes -> resumes at tick 0 without skipping it!
+        FakePlayer early = new FakePlayer(clock);
+        manager.handlePlayerJoin(early.target());
+        clock.advanceTo(5L);
+        assertTrue(early.events.isEmpty());
+        assertEquals(1, manager.pauseAll());
+        clock.advanceTo(50L);
+        assertTrue(early.events.isEmpty());
+
+        manager.applyReloadSnapshot(snapshotOf(manager.nextReloadGeneration(), cfgWithDelay, s1, s2), List.of(early.target()));
+        clock.advanceTo(50L);
+        assertEquals(1, early.events.size());
+        assertEquals(VanillaInstrument.HARP, early.events.get(0).note().instrument());
+
+        // Pause again, then reload with s1.nbs removed -> falls back gracefully to s2.nbs tick 0.
+        assertEquals(1, manager.pauseAll());
+        PluginConfig s2Only = new PluginConfig(true, 1.0f, 0L, 0L, "RECORDS", true, List.of("s2.nbs"));
+        manager.applyReloadSnapshot(snapshotOf(manager.nextReloadGeneration(), s2Only, s2), List.of(early.target()));
+        clock.advanceTo(50L);
+        assertEquals("s2.nbs", manager.sessionStatus(early.id).orElseThrow().songFileName());
+        assertEquals(VanillaInstrument.PLING, early.events.get(early.events.size() - 1).note().instrument());
     }
 }

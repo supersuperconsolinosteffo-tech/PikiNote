@@ -84,9 +84,9 @@ public final class PikiNotePlugin extends JavaPlugin {
         getServer().getAsyncScheduler().cancelTasks(this);
         getServer().getGlobalRegionScheduler().cancelTasks(this);
         if (playbackManager != null) {
-            int stopped = playbackManager.activeSessionCount();
+            int stopped = playbackManager.activeSessionCount() + playbackManager.pausedSessionCount();
             playbackManager.stopAll();
-            getLogger().info("PikiNote disabled cleanly (" + stopped + " active session(s) stopped).");
+            getLogger().info("PikiNote disabled cleanly (" + stopped + " session(s) stopped).");
         }
     }
 

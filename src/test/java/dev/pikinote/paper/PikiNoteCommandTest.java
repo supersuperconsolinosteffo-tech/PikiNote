@@ -3,9 +3,13 @@ package dev.pikinote.paper;
 import dev.pikinote.nbs.NbsParser;
 import dev.pikinote.nbs.NbsSong;
 import dev.pikinote.playback.PlaybackManager;
+import dev.pikinote.playback.PlayerTarget;
 import dev.pikinote.playback.PlaylistSnapshot;
 import dev.pikinote.playback.PluginConfig;
+import dev.pikinote.playback.ScheduledHandle;
+import dev.pikinote.playback.SoundSink;
 import dev.pikinote.playback.TrackLoadResult;
+import dev.pikinote.nbs.PlayableNote;
 import dev.pikinote.testutil.NbsTestWriter;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.TextComponent;
@@ -18,6 +22,7 @@ import java.lang.reflect.Proxy;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -86,19 +91,22 @@ class PikiNoteCommandTest {
 
         cmd.onCommand(regularPlayer, DUMMY_COMMAND, "pikinote", new String[] {"reload"});
         cmd.onCommand(regularPlayer, DUMMY_COMMAND, "pikinote", new String[] {"info"});
+        cmd.onCommand(regularPlayer, DUMMY_COMMAND, "pikinote", new String[] {"stop"});
         cmd.onCommand(regularPlayer, DUMMY_COMMAND, "pikinote", new String[0]);
 
         assertFalse(reloadCalled.get(), "Unauthorized player must never trigger reload");
-        assertEquals(3, messages.size());
+        assertFalse(manager.isGloballyPaused(), "Unauthorized player must never trigger global pause");
+        assertEquals(4, messages.size());
         for (String msg : messages) {
             assertTrue(msg.contains("permission") && msg.contains("pikinote.admin"), "Unexpected error: " + msg);
         }
 
         assertEquals(List.of(), cmd.onTabComplete(regularPlayer, DUMMY_COMMAND, "pikinote", new String[] {""}));
+        assertEquals(List.of(), cmd.onTabComplete(regularPlayer, DUMMY_COMMAND, "pikinote", new String[] {"s"}));
     }
 
     @Test
-    void exposesOnlyReloadAndInfoSubcommands() throws Exception {
+    void exposesReloadInfoAndStopSubcommands() throws Exception {
         PlaybackManager manager = new PlaybackManager();
         NbsSong okSong = NbsParser.parse("ok.nbs", new NbsTestWriter().name("Holiday Song").addNote(0, 0, 7, 45).toBytes());
         PlaylistSnapshot snapshot = new PlaylistSnapshot(
@@ -124,16 +132,17 @@ class PikiNoteCommandTest {
         List<String> adminMessages = new ArrayList<>();
         CommandSender admin = mockSender(true, adminMessages);
 
-        // Tab completion exposes strictly reload and info
-        assertEquals(List.of("reload", "info"), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {""}));
+        // Tab completion exposes strictly reload, info, and stop
+        assertEquals(List.of("reload", "info", "stop"), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {""}));
         assertEquals(List.of("reload"), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {"r"}));
         assertEquals(List.of("info"), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {"i"}));
+        assertEquals(List.of("stop"), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {"s"}));
         assertEquals(List.of(), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {"skip"}));
         assertEquals(List.of(), cmd.onTabComplete(admin, DUMMY_COMMAND, "pikinote", new String[] {"info", "extra"}));
 
         // Unknown subcommand prints usage
         cmd.onCommand(admin, DUMMY_COMMAND, "pikinote", new String[] {"skip"});
-        assertTrue(adminMessages.get(0).contains("/pikinote <reload|info>"));
+        assertTrue(adminMessages.get(0).contains("/pikinote <reload|info|stop>"));
 
         // /pikinote info displays required fields
         adminMessages.clear();
@@ -155,5 +164,111 @@ class PikiNoteCommandTest {
         assertTrue(reloadText.contains("[WARN] Sample warning"));
         assertTrue(reloadText.contains("[FAIL] broken.nbs"));
         assertTrue(reloadText.contains("Active player sessions: 3"));
+    }
+
+    @Test
+    void authorizedAdminCanExecuteStopToGloballyPauseWithoutRemovingPlaylist() throws Exception {
+        PlaybackManager manager = new PlaybackManager();
+        NbsSong song = NbsParser.parse("track.nbs", new NbsTestWriter().name("Lobby Theme").addNote(0, 0, 7, 45).toBytes());
+        PlaylistSnapshot snapshot = new PlaylistSnapshot(
+                manager.nextReloadGeneration(),
+                Instant.now(),
+                PluginConfig.defaults(),
+                List.of(song),
+                List.of(TrackLoadResult.success("track.nbs", song, List.of())),
+                List.of()
+        );
+        manager.applyReloadSnapshot(snapshot, List.of());
+
+        UUID playerId = UUID.randomUUID();
+        AtomicBoolean taskCancelled = new AtomicBoolean(false);
+        AtomicBoolean soundsStopped = new AtomicBoolean(false);
+        PlayerTarget onlinePlayer = new PlayerTarget(
+                playerId,
+                new SoundSink() {
+                    @Override
+                    public UUID playerId() {
+                        return playerId;
+                    }
+
+                    @Override
+                    public boolean isOnline() {
+                        return true;
+                    }
+
+                    @Override
+                    public void playNote(PlayableNote note, float masterVolume) {
+                    }
+
+                    @Override
+                    public void stopPlayingSounds() {
+                        soundsStopped.set(true);
+                    }
+                },
+                (delay, task, retired) -> new ScheduledHandle() {
+                    @Override
+                    public void cancel() {
+                        taskCancelled.set(true);
+                    }
+
+                    @Override
+                    public boolean isCancelled() {
+                        return taskCancelled.get();
+                    }
+                }
+        );
+        assertTrue(manager.handlePlayerJoin(onlinePlayer));
+        assertEquals(1, manager.activeSessionCount());
+
+        PikiNoteCommand cmd = new PikiNoteCommand(
+                manager,
+                new PikiNoteCommand.EnvironmentInfo("1.0.0", "1.21.11", "Paper", "1.21.11", "21.0.8"),
+                () -> 1,
+                cb -> {
+                    PlaylistSnapshot reloaded = new PlaylistSnapshot(
+                            manager.nextReloadGeneration(),
+                            Instant.now(),
+                            PluginConfig.defaults(),
+                            List.of(song),
+                            List.of(TrackLoadResult.success("track.nbs", song, List.of())),
+                            List.of()
+                    );
+                    boolean applied = manager.applyReloadSnapshot(reloaded, List.of(onlinePlayer));
+                    cb.accept(new PikiNoteCommand.ReloadReport(applied, reloaded, 2L, manager.activeSessionCount()));
+                }
+        );
+
+        List<String> messages = new ArrayList<>();
+        CommandSender admin = mockSender(true, messages);
+
+        cmd.onCommand(admin, DUMMY_COMMAND, "pikinote", new String[] {"stop"});
+        assertTrue(manager.isGloballyPaused());
+        assertTrue(taskCancelled.get());
+        assertTrue(soundsStopped.get());
+        assertEquals(0, manager.activeSessionCount());
+        assertEquals(1, manager.pausedSessionCount());
+        assertEquals(1, manager.currentSnapshot().orElseThrow().loadedCount(), "Playlist entries must remain intact");
+        assertTrue(String.join("\n", messages).contains("paused globally"));
+        assertTrue(String.join("\n", messages).contains("/pikinote reload"));
+
+        // Running /pikinote stop again is idempotent and reports already paused
+        messages.clear();
+        cmd.onCommand(admin, DUMMY_COMMAND, "pikinote", new String[] {"stop"});
+        assertTrue(String.join("\n", messages).contains("already globally paused"));
+        assertEquals(1, manager.pausedSessionCount());
+
+        // /pikinote info reflects global paused state and preserved sessions
+        messages.clear();
+        cmd.onCommand(admin, DUMMY_COMMAND, "pikinote", new String[] {"info"});
+        String infoText = String.join("\n", messages);
+        assertTrue(infoText.contains("Paused globally"));
+        assertTrue(infoText.contains("0 active, 1 paused (1 online player)"));
+
+        // /pikinote reload clears global pause and restores active playback
+        messages.clear();
+        cmd.onCommand(admin, DUMMY_COMMAND, "pikinote", new String[] {"reload"});
+        assertFalse(manager.isGloballyPaused());
+        assertEquals(1, manager.activeSessionCount());
+        assertEquals(0, manager.pausedSessionCount());
     }
 }
